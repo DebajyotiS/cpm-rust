@@ -1,0 +1,2598 @@
+//! Epithelial morphogenesis: growth from one cell, polarity, oriented
+//! division, pump-driven lumens, breakable junctions.
+//!
+//! This is a sibling of [`crate::model::CPM`], not an extension of it. The
+//! validated engine assumes a fixed set of cells, integer interface counts
+//! and a one-site halo. Division, weighted wide stencils and lumens violate
+//! all three, so adding them there would put those guarantees at risk. The
+//! two engines share the RNG (`rng.rs`), the topology tables
+//! (`simple_point.rs`) and the binomial-thinned interface proposal that
+//! `config::ProposalMode::EdgeList` uses.
+//!
+//! Sampling is Metropolis at `T = 1`. Only sites with a foreign face
+//! neighbour are ever proposed, and one MCS still means `N_sites` uniform
+//! attempts, so the cost of a run does not depend on the size of the box.
+//!
+//! The conservative part is
+//!
+//! ```text
+//! H = sum_cells  lambda_V (V - V*)^2 + lambda_I (I - I*)^2
+//!   + sum_lumens lambda_L (V - V*)^2
+//!   + alpha V_tissue^2                         (elastic matrix)
+//!   + sum_links  lambda_J max(0, d_ij - d0)^2  (junction tethers)
+//!   + sum_<x,y>  w(x-y) J(x, y)                (contact energy)
+//! ```
+//!
+//! `J` depends on cell polarity: a cell's lumen-facing cost is low only
+//! inside its apical cone. Polarity, targets and links are updated every
+//! `update_every` MCS, between sweeps.
+//!
+//! Every cell type carries its own [`Params`] ([`TissueModel`]), so any
+//! mechanism can differ between types. Migration is the Act model of
+//! `energy::ActTerm`: non-conservative, priced in acceptance only, and absent
+//! from [`Morphogenesis::energy`].
+
+// Axis loops index several `[f64; D]` at once; iterators would obscure them.
+#![allow(clippy::needless_range_loop)]
+
+mod model;
+pub mod schedule;
+pub mod status;
+pub mod summary;
+pub mod theta;
+
+pub use model::{Recruits, TissueModel, SHARED};
+pub use schedule::{Change, Since, Target};
+pub use status::{Flag, Moment};
+
+use self::schedule::{Landmarks, Progress};
+use crate::connectivity::topology_offset_deltas;
+use crate::rng::{rng_from_seed, Rng};
+use crate::simple_point::{canonical_offsets_2d, simple_point_table_3d, FastChecker};
+use crate::simple_point::{direct_checker_3d, SimplePointTable2D};
+use rand::Rng as _;
+use rand_distr::{Binomial, Distribution, StandardNormal};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Wide enough for the radius-3 planar stencil.
+const PAD: usize = 3;
+/// Contact weights are normalised so a flat interface costs `3 J` per unit
+/// length (2D) or area (3D), the value the unweighted Moore stencil gives.
+const CONTACT_NORM: f64 = 3.0;
+/// Marks a site as visited during a flood fill, then cleared.
+const MARK: u32 = 1 << 31;
+
+macro_rules! params {
+    ($($(#[$doc:meta])* $name:ident = $default:expr;)*) => {
+        /// Every coupling and rate. Energies are in units of `T`, lengths in
+        /// sites, times in MCS.
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Params { $($(#[$doc])* pub $name: f64,)* }
+        impl Default for Params {
+            fn default() -> Self { Self { $($name: $default,)* } }
+        }
+        impl Params {
+            pub const NAMES: &'static [&'static str] = &[$(stringify!($name),)*];
+            /// Set a parameter by name; `Err` carries an actionable message.
+            pub fn set(&mut self, name: &str, value: f64) -> Result<(), String> {
+                if !value.is_finite() { return Err(format!("{name} must be finite, got {value}")); }
+                match name {
+                    $(stringify!($name) => self.$name = value,)*
+                    _ => return Err(format!("unknown parameter {name:?}; expected one of {:?}", Self::NAMES)),
+                }
+                Ok(())
+            }
+            pub fn get(&self, name: &str) -> Option<f64> {
+                match name { $(stringify!($name) => Some(self.$name),)* _ => None }
+            }
+        }
+    };
+}
+
+params! {
+    /// Volume of a newborn cell; it doubles before dividing.
+    target_volume = 220.0;
+    lambda_volume = 0.05;
+    lambda_interface = 0.006;
+    /// Target interface relative to a disc or sphere of the same volume.
+    interface_excess = 1.08;
+    interface_excess_mature = 1.08;
+    /// Log-normal spread of cell size; half of it is inherited.
+    size_noise = 0.0;
+
+    j_cell_cell = 1.6;
+    j_cell_cell_mature = 1.6;
+    /// Basal face against the matrix.
+    j_cell_matrix = 1.2;
+    j_cell_matrix_mature = 1.2;
+    /// Apical face against the matrix.
+    j_apical_matrix = 4.0;
+    /// Apical face against a lumen: apical tension.
+    j_apical_lumen = 1.1;
+    j_apical_lumen_mature = 1.1;
+    /// Any other face against a lumen.
+    j_basolateral_lumen = 4.0;
+    j_lumen_matrix = 20.0;
+    /// Cosine of the apical cone's half-angle. `<= -1` makes `J` blind to polarity.
+    apical_cos = 0.35;
+
+    lambda_lumen = 0.02;
+    /// Osmotic drive: the pressure at which inflow stops.
+    pump_pressure = 0.7;
+    pump_pressure_mature = 0.7;
+    /// Inflow per unit of apical surface.
+    pump_rate = 0.04;
+    /// Outflow per lining cell and unit of pressure.
+    leak_rate = 0.02;
+    /// Rate at which two facing apical surfaces open a new lumen.
+    nucleation_rate = 0.002;
+    lumen_seed_volume = 40.0;
+    /// 1 for living cells that never tear open between two lumens, as tight
+    /// junctions and basement membrane prevent. Lumens then join only through
+    /// dying cells or other types. At 0 any wall may tear.
+    seals_lumens = 0.0;
+    matrix_elasticity = 1e-5;
+
+    /// Cell cycle length.
+    cycle_mcs = 5000.0;
+    cycle_noise = 0.2;
+    /// Growth pauses when a cell is squeezed below this fraction of its target.
+    growth_min_fill = 0.9;
+    /// Spread of the division axis about the plane of the sheet, in radians. `>= 9` is random.
+    division_noise = 0.15;
+    /// How strongly daughters without a lumen point at their shared junction.
+    midbody_polarity = 0.0;
+
+    /// 1 for matrix and lumen cues; 0 for a wandering, uninformed axis.
+    polarity_cue = 1.0;
+    polarity_rate = 0.02;
+    /// Relaxation rate for a cell that touches neither matrix nor lumen.
+    polarity_decay = 0.02;
+    polarity_noise = 0.01;
+    /// Alignment with neighbours, per MCS.
+    polarity_coupling = 0.0;
+
+    /// MCS of lumen contact before a cell starts to mature. `mature_mcs = 0` disables maturation.
+    mature_delay = 0.0;
+    /// MCS over which `*_mature` values replace the initial ones.
+    mature_mcs = 0.0;
+
+    /// Stiffness of junction tethers; 0 disables them.
+    junction_strength = 0.0;
+    /// Strain at which a tether breaks.
+    junction_break = 0.5;
+
+    /// Act migration strength; 0 disables it.
+    lambda_act = 0.0;
+    /// MCS for which a freshly gained site stays active.
+    max_act = 20.0;
+
+    /// 0 for a cell that never grows or divides, such as a visiting T cell.
+    divides = 1.0;
+    /// Damage dealt to another cell type per shared face and MCS.
+    kill_rate = 0.0;
+    /// Contact area, in faces, at which a killer works at half its top speed
+    /// of `kill_rate * kill_faces`. 0 keeps damage proportional to contact.
+    kill_faces = 0.0;
+    /// Kills a killer has in it; its strength falls linearly to zero as they
+    /// are spent, and daughters inherit what is left. 0 never tires.
+    kill_capacity = 0.0;
+    /// Chance per MCS of dying of age.
+    death_rate = 0.0;
+    /// 1 for a type that grows and divides only while touching a type it can
+    /// kill, whatever the rest of the tissue does.
+    antigen_driven = 0.0;
+
+    /// Pull up the gradient of the attractant, per unit radius of movement.
+    chemotaxis = 0.0;
+    /// Attractant given off by a healthy cell, and what full damage adds.
+    secretion = 0.0;
+    alarm = 0.0;
+    /// Distance over which the attractant decays.
+    attractant_range = 40.0;
+    /// Concentration at half-maximal sensing. A source of strength 1 gives
+    /// `exp(-r / range) / r` at distance `r`.
+    attractant_half = 0.01;
+    /// Share of incoming damage that counts; 0 makes a type immune to killing.
+    vulnerability = 1.0;
+    /// Damage repaired per MCS. A cell dies once its damage reaches 1.
+    repair_rate = 0.0;
+    /// Fluid a lumen loses per MCS and face exposed to the matrix.
+    breach_leak = 0.5;
+
+    /// MCS without matrix contact before a cell dies. 0 disables death.
+    shed_mcs = 0.0;
+
+    /// Nuclear share of cell volume; 0 disables nuclei.
+    nucleus_fraction = 0.0;
+    nucleus_lambda = 0.1;
+    nucleus_tension = 1.0;
+    /// Cost of pressing the nucleus against the cell membrane.
+    nucleus_wall = 3.0;
+    /// Pull towards the basal side.
+    nucleus_basal = 0.12;
+
+    update_every = 5.0;
+    /// 1 for the wide isotropic contact stencil, 0 for the cheaper unit shell.
+    wide_stencil = 1.0;
+    /// 1 draws targets from the whole box instead of the interface set. The
+    /// two sample the same chain; this one exists to check the other.
+    uniform_proposal = 0.0;
+}
+
+impl Params {
+    pub fn validate(&self) -> Result<(), String> {
+        let positive = [
+            ("target_volume", self.target_volume),
+            ("cycle_mcs", self.cycle_mcs),
+            ("update_every", self.update_every),
+        ];
+        for (name, v) in positive {
+            if v <= 0.0 {
+                return Err(format!("{name} must be positive, got {v}"));
+            }
+        }
+        let non_negative = [
+            ("lambda_volume", self.lambda_volume),
+            ("lambda_interface", self.lambda_interface),
+            ("lambda_lumen", self.lambda_lumen),
+            ("matrix_elasticity", self.matrix_elasticity),
+            ("junction_strength", self.junction_strength),
+            ("pump_rate", self.pump_rate),
+            ("leak_rate", self.leak_rate),
+            ("mature_mcs", self.mature_mcs),
+            ("shed_mcs", self.shed_mcs),
+            ("lambda_act", self.lambda_act),
+            ("kill_rate", self.kill_rate),
+            ("vulnerability", self.vulnerability),
+            ("repair_rate", self.repair_rate),
+            ("breach_leak", self.breach_leak),
+            ("kill_faces", self.kill_faces),
+            ("kill_capacity", self.kill_capacity),
+            ("death_rate", self.death_rate),
+            ("chemotaxis", self.chemotaxis),
+            ("secretion", self.secretion),
+            ("alarm", self.alarm),
+        ];
+        for (name, v) in non_negative {
+            if v < 0.0 {
+                return Err(format!("{name} must be non-negative, got {v}"));
+            }
+        }
+        if self.lambda_act > 0.0 && self.max_act < 1.0 {
+            return Err(format!(
+                "max_act must be at least 1 when lambda_act > 0, got {}",
+                self.max_act
+            ));
+        }
+        if self.attractant_range <= 0.0 || self.attractant_half <= 0.0 {
+            return Err("attractant_range and attractant_half must be positive".into());
+        }
+        if !(0.0..0.8).contains(&self.nucleus_fraction) {
+            return Err("nucleus_fraction must be in [0, 0.8)".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Matrix,
+    Cell,
+    Lumen,
+}
+
+/// One labelled object. Cells and lumens share an id space; id 0 is matrix.
+#[derive(Clone, Debug)]
+pub struct Body<const D: usize> {
+    pub kind: Kind,
+    /// Index into [`TissueModel::types`]; 0 and unused for lumens.
+    pub type_index: usize,
+    pub alive: bool,
+    pub volume: f64,
+    pub volume_target: f64,
+    pub interface: f64,
+    pub interface_target: f64,
+    pub sum: [f64; D],
+    pub polarity: [f64; D],
+    /// 0 for a newborn lining, 1 once `*_mature` values apply.
+    pub maturity: f64,
+    pub parent: u32,
+    /// This cell's own birth volume (`target_volume` unless `size_noise > 0`).
+    pub birth_volume: f64,
+    growth: f64,
+    lining_mcs: f64,
+    detached_mcs: f64,
+    /// Accumulated damage; the cell dies at 1.
+    pub damage: f64,
+    /// Damage dealt to others, in units of whole kills, by this lineage.
+    pub dealt: f64,
+    /// Faces shared with cells this one can kill.
+    pub target_faces: f64,
+    /// Energy gained per site of movement up the attractant gradient.
+    pull: [f64; D],
+    pub dying: bool,
+    breach: f64,
+    nucleus: f64,
+    anchor: usize,
+    touches_matrix: f64,
+    touches_lumen: f64,
+    /// Lumens only: summed pump conductance, its drive-weighted sum, and leak.
+    conductance: f64,
+    inflow: f64,
+    leak: f64,
+    links: Vec<(u32, f64)>,
+}
+
+impl<const D: usize> Body<D> {
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            type_index: 0,
+            alive: true,
+            volume: 0.0,
+            volume_target: 0.0,
+            interface: 0.0,
+            interface_target: 0.0,
+            sum: [0.0; D],
+            polarity: [0.0; D],
+            maturity: 0.0,
+            parent: 0,
+            birth_volume: 0.0,
+            growth: 0.0,
+            lining_mcs: 0.0,
+            detached_mcs: 0.0,
+            damage: 0.0,
+            dealt: 0.0,
+            target_faces: 0.0,
+            pull: [0.0; D],
+            dying: false,
+            breach: 0.0,
+            nucleus: 0.0,
+            anchor: 0,
+            touches_matrix: 0.0,
+            touches_lumen: 0.0,
+            conductance: 0.0,
+            inflow: 0.0,
+            leak: 0.0,
+            links: Vec::new(),
+        }
+    }
+    pub fn centroid(&self) -> [f64; D] {
+        std::array::from_fn(|d| self.sum[d] / self.volume.max(1.0))
+    }
+}
+
+/// The set of sites with at least one foreign face neighbour.
+struct Interface {
+    position: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl Interface {
+    fn set(&mut self, flat: usize, member: bool) {
+        let at = self.position[flat];
+        if member && at == u32::MAX {
+            self.position[flat] = self.list.len() as u32;
+            self.list.push(flat as u32);
+        } else if !member && at != u32::MAX {
+            let last = self.list.pop().expect("member implies non-empty");
+            if last as usize != flat {
+                self.list[at as usize] = last;
+                self.position[last as usize] = at;
+            }
+            self.position[flat] = u32::MAX;
+        }
+    }
+}
+
+/// When to stop and what to keep.
+#[derive(Clone, Copy, Debug)]
+pub struct RunLimits {
+    pub max_mcs: u64,
+    pub max_cells: usize,
+    /// MCS to continue after `max_cells` is reached.
+    pub tail_mcs: u64,
+    /// 0 keeps only the final state.
+    pub sample_every: u64,
+}
+
+/// State cropped to the tissue's bounding box.
+#[derive(Clone, Debug)]
+pub struct Snapshot<const D: usize> {
+    pub mcs: u64,
+    pub origin: [usize; D],
+    pub shape: [usize; D],
+    pub labels: Vec<u32>,
+    pub nuclei: Vec<u8>,
+    /// `(id, body)` for everything alive.
+    pub bodies: Vec<(u32, Body<D>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Outcome<const D: usize> {
+    pub snapshots: Vec<Snapshot<D>>,
+    pub mcs: u64,
+    /// Interface attempts actually made.
+    pub attempts: u64,
+    pub touched_edge: bool,
+    /// Empty when nothing looks wrong.
+    pub flags: Vec<Flag>,
+    pub history: Vec<Moment>,
+    /// MCS at which each scheduled change took hold.
+    pub applied_at: Vec<Option<u64>>,
+    /// Fingerprint of the model, grid and layout versions.
+    pub model_hash: String,
+    pub seconds: f64,
+}
+
+pub struct Morphogenesis<const D: usize> {
+    pub model: TissueModel,
+    pub bodies: Vec<Body<D>>,
+    pub mcs: u64,
+    pub attempts: u64,
+    pub touched_edge: bool,
+    /// Cells that died, by type.
+    pub deaths: Vec<usize>,
+    growth_stopped: bool,
+    dims: [usize; D],
+    strides: [usize; D],
+    sites: Vec<u32>,
+    nuclei: Vec<u8>,
+    /// MCS at which each site was last copied into; empty without migration.
+    copied_at: Vec<u32>,
+    interface: Interface,
+    stencil: Vec<([f64; D], isize, f64)>,
+    faces: Vec<isize>,
+    shell: Vec<isize>,
+    checker: &'static FastChecker,
+    table_2d: SimplePointTable2D,
+    rng: Rng,
+    n_cells: usize,
+    max_cells: usize,
+    tissue_volume: f64,
+}
+
+fn norm<const D: usize>(v: &[f64; D]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+fn checker_for<const D: usize>() -> &'static FastChecker {
+    static CHECKER_2D: OnceLock<FastChecker> = OnceLock::new();
+    match D {
+        2 => CHECKER_2D.get_or_init(|| FastChecker::new(&canonical_offsets_2d())),
+        _ => direct_checker_3d(),
+    }
+}
+
+/// Offsets with Crofton-style weights: the cost of a flat interface is nearly
+/// the same in every direction. Residual spread (rms over directions) is 0.5%
+/// for the wide 3D stencil against 2.7% for the unweighted 18-neighbour one.
+fn contact_stencil<const D: usize>(wide: bool) -> Vec<([i32; D], f64)> {
+    let (reach, weights): (i32, &[f64]) = match (D, wide) {
+        (2, true) => (3, &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
+        (2, false) => (1, &[0.0, 1.0, 0.75]),
+        (_, true) => (2, &[0.0, 0.0326, 0.0630, 0.0491, 0.0652, 0.0843, 0.0808]),
+        (_, false) => (1, &[0.0, 0.5560, 0.3214, 0.2313]),
+    };
+    let side = (2 * reach + 1) as usize;
+    let mut out = Vec::new();
+    for k in 0..side.pow(D as u32) {
+        let mut rest = k;
+        let o: [i32; D] = std::array::from_fn(|_| {
+            let c = (rest % side) as i32 - reach;
+            rest /= side;
+            c
+        });
+        let r2 = o.iter().map(|c| c * c).sum::<i32>() as usize;
+        if r2 < weights.len() && weights[r2] > 0.0 {
+            out.push((o, weights[r2]));
+        }
+    }
+    // Normalise on the direction average of sum_k w_k |o_k . n| / 2, using
+    // E|o . n| = c_D |o| with c_2 = 2/pi and c_3 = 1/2.
+    let c = if D == 2 {
+        2.0 / std::f64::consts::PI
+    } else {
+        0.5
+    };
+    let mean: f64 = out
+        .iter()
+        .map(|(o, w)| w * c * (o.iter().map(|x| x * x).sum::<i32>() as f64).sqrt() / 2.0)
+        .sum();
+    out.iter()
+        .map(|&(o, w)| (o, w * CONTACT_NORM / mean))
+        .collect()
+}
+
+impl<const D: usize> Morphogenesis<D> {
+    pub fn new(grid: [usize; D], seed: u64, model: TissueModel) -> Result<Self, String> {
+        model.validate()?;
+        if grid.iter().any(|&g| g < 16) {
+            return Err(format!(
+                "every grid axis must be at least 16 sites, got {grid:?}"
+            ));
+        }
+        let padded: [usize; D] = std::array::from_fn(|d| grid[d] + 2 * PAD);
+        let mut strides = [1usize; D];
+        for d in (0..D - 1).rev() {
+            strides[d] = strides[d + 1] * padded[d + 1];
+        }
+        let total: usize = padded.iter().product();
+        if total >= MARK as usize {
+            return Err(format!("grid {grid:?} has too many sites"));
+        }
+        let flat =
+            |o: &[i32; D]| -> isize { (0..D).map(|d| o[d] as isize * strides[d] as isize).sum() };
+        let stencil = contact_stencil::<D>(model.shared().wide_stencil > 0.5)
+            .iter()
+            .map(|(o, w)| (std::array::from_fn(|d| o[d] as f64), flat(o), *w))
+            .collect();
+        let faces = (0..D)
+            .flat_map(|d| [strides[d] as isize, -(strides[d] as isize)])
+            .collect();
+        let migrates = model.types.iter().any(|t| t.lambda_act > 0.0)
+            || model.schedule.iter().any(|c| c.name == "lambda_act");
+        let deaths = vec![0; model.types.len()];
+        let mut sim = Self {
+            model,
+            bodies: vec![Body::new(Kind::Matrix)],
+            mcs: 0,
+            attempts: 0,
+            touched_edge: false,
+            deaths,
+            growth_stopped: false,
+            dims: grid,
+            strides,
+            sites: vec![0; total],
+            nuclei: vec![0; total],
+            copied_at: vec![0; if migrates { total } else { 0 }],
+            interface: Interface {
+                position: vec![u32::MAX; total],
+                list: Vec::new(),
+            },
+            stencil,
+            faces,
+            shell: topology_offset_deltas::<D>(strides),
+            checker: checker_for::<D>(),
+            table_2d: SimplePointTable2D::generate(),
+            rng: rng_from_seed(seed),
+            n_cells: 0,
+            max_cells: usize::MAX,
+            tissue_volume: 0.0,
+        };
+        sim.place_founders()?;
+        Ok(sim)
+    }
+
+    pub fn n_cells(&self) -> usize {
+        self.n_cells
+    }
+
+    fn n_sites(&self) -> f64 {
+        self.dims.iter().map(|&d| d as f64).product()
+    }
+
+    fn gauss(&mut self) -> f64 {
+        StandardNormal.sample(&mut self.rng)
+    }
+
+    fn coord(&self, mut flat: usize) -> [f64; D] {
+        std::array::from_fn(|d| {
+            let c = flat / self.strides[d];
+            flat %= self.strides[d];
+            c as f64
+        })
+    }
+
+    fn step(flat: usize, offset: isize) -> usize {
+        (flat as isize + offset) as usize
+    }
+
+    /// The parameters of `id`'s cell type.
+    fn p(&self, id: usize) -> &Params {
+        &self.model.types[self.bodies[id].type_index]
+    }
+
+    fn radius(volume: f64) -> f64 {
+        if D == 2 {
+            (volume / std::f64::consts::PI).sqrt()
+        } else {
+            (0.75 * volume / std::f64::consts::PI).cbrt()
+        }
+    }
+
+    /// Founders start as touching balls packed around the middle of the box,
+    /// in random order when there is more than one.
+    fn place_founders(&mut self) -> Result<(), String> {
+        let mut types = self.model.founders.clone();
+        for i in (1..types.len()).rev() {
+            types.swap(i, self.rng.gen_range(0..=i));
+        }
+        let largest = types
+            .iter()
+            .map(|&t| Self::radius(self.model.types[t].target_volume))
+            .fold(0.0, f64::max);
+        let spacing = ((2.0 * largest).ceil() * self.model.founder_spacing).round() as i64;
+        let side = (types.len() as f64).powf(1.0 / D as f64).ceil() as i64 + 2;
+        let span = (2 * side + 1) as usize;
+        let mut spots: Vec<[i64; D]> = (0..span.pow(D as u32))
+            .map(|k| {
+                let mut rest = k;
+                std::array::from_fn(|_| {
+                    let c = (rest % span) as i64 - side;
+                    rest /= span;
+                    c
+                })
+            })
+            .collect();
+        spots.sort_by_key(|c| (c.iter().map(|x| x * x).sum::<i64>(), *c));
+        // Spread-out founders are centred as a group.
+        let offset: [f64; D] = std::array::from_fn(|d| {
+            let used = &spots[..types.len()];
+            let mean = used.iter().map(|s| s[d] as f64).sum::<f64>() / used.len() as f64;
+            if self.model.founder_spacing > 1.0 {
+                (mean * spacing as f64).round()
+            } else {
+                0.0
+            }
+        });
+        for (i, (&t, spot)) in types.iter().zip(&spots).enumerate() {
+            let id = i + 1;
+            let v0 = self.model.types[t].target_volume;
+            let reach = Self::radius(v0);
+            let centre: [f64; D] = std::array::from_fn(|d| {
+                (PAD + self.dims[d] / 2) as f64 + (spot[d] * spacing) as f64 - offset[d]
+            });
+            if (0..D).any(|d| {
+                centre[d] - reach < PAD as f64 || centre[d] + reach >= (PAD + self.dims[d]) as f64
+            }) {
+                return Err(format!(
+                    "grid {:?} is too small for {} founders of radius {largest:.1}",
+                    self.dims,
+                    types.len()
+                ));
+            }
+            let mut body = Body::new(Kind::Cell);
+            body.type_index = t;
+            body.birth_volume = v0;
+            body.volume_target = if types.len() == 1 { 1.2 * v0 } else { v0 };
+            self.bodies.push(body);
+            self.n_cells += 1;
+            self.draw_growth(id);
+            self.refresh_targets(id);
+            let start: usize = (0..D).map(|d| centre[d] as usize * self.strides[d]).sum();
+            let mut stack = vec![start];
+            while let Some(q) = stack.pop() {
+                if self.sites[q] != 0 {
+                    continue;
+                }
+                let x = self.coord(q);
+                if norm::<D>(&std::array::from_fn(|d| x[d] - centre[d])) > reach {
+                    continue;
+                }
+                self.put(q, id);
+                stack.extend(self.faces.iter().map(|&o| Self::step(q, o)));
+            }
+            self.bodies[id].anchor = start;
+        }
+        Ok(())
+    }
+
+    // ---- energies -------------------------------------------------------
+
+    fn is_apical(&self, id: usize, x: &[f64; D]) -> bool {
+        let c = self.p(id).apical_cos;
+        if c <= -1.0 {
+            return true;
+        }
+        let b = &self.bodies[id];
+        let (mut dot, mut rr, mut pp) = (0.0, 0.0, 0.0);
+        for d in 0..D {
+            let r = x[d] - b.sum[d] / b.volume;
+            dot += r * b.polarity[d];
+            rr += r * r;
+            pp += b.polarity[d] * b.polarity[d];
+        }
+        dot > 0.0 && pp > 0.04 && dot * dot > c * c * rr * pp
+    }
+
+    fn contact(&self, a: usize, xa: &[f64; D], b: usize, xb: &[f64; D]) -> f64 {
+        let mix = |early: f64, late: f64, m: f64| early + (late - early) * m;
+        let against_lumen = |cell: usize, x: &[f64; D]| {
+            let p = self.p(cell);
+            if self.is_apical(cell, x) {
+                mix(
+                    p.j_apical_lumen,
+                    p.j_apical_lumen_mature,
+                    self.bodies[cell].maturity,
+                )
+            } else {
+                p.j_basolateral_lumen
+            }
+        };
+        let against_matrix = |cell: usize, x: &[f64; D]| {
+            let p = self.p(cell);
+            if p.apical_cos > -1.0 && self.is_apical(cell, x) {
+                p.j_apical_matrix
+            } else {
+                mix(
+                    p.j_cell_matrix,
+                    p.j_cell_matrix_mature,
+                    self.bodies[cell].maturity,
+                )
+            }
+        };
+        match (self.bodies[a].kind, self.bodies[b].kind) {
+            (Kind::Cell, Kind::Cell) => {
+                // Maturation shifts each side's half of the pair energy.
+                let shift = |id: usize| {
+                    let p = self.p(id);
+                    0.5 * self.bodies[id].maturity * (p.j_cell_cell_mature - p.j_cell_cell)
+                };
+                self.model.adhesion[self.bodies[a].type_index][self.bodies[b].type_index]
+                    + shift(a)
+                    + shift(b)
+            }
+            (Kind::Cell, Kind::Lumen) => against_lumen(a, xa),
+            (Kind::Lumen, Kind::Cell) => against_lumen(b, xb),
+            (Kind::Cell, Kind::Matrix) => against_matrix(a, xa),
+            (Kind::Matrix, Kind::Cell) => against_matrix(b, xb),
+            (Kind::Lumen, Kind::Matrix) | (Kind::Matrix, Kind::Lumen) => {
+                self.model.shared().j_lumen_matrix
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn interface_deltas(&self, q: usize, a: usize, b: usize) -> (f64, f64) {
+        let (mut da, mut db) = (0.0, 0.0);
+        for &(_, o, w) in &self.stencil {
+            let n = self.sites[Self::step(q, o)] as usize;
+            da += if n == a { w } else { -w };
+            db += if n == b { -w } else { w };
+        }
+        (da, db)
+    }
+
+    fn strain_limit(&self, a: usize, b: usize) -> f64 {
+        1.0 + 0.5 * (self.p(a).junction_break + self.p(b).junction_break)
+    }
+
+    /// Geometric mean, so a type without junctions forms none with anyone.
+    fn link_strength(&self, a: usize, b: usize) -> f64 {
+        (self.p(a).junction_strength * self.p(b).junction_strength).sqrt()
+    }
+
+    fn tether(&self, a: usize, b: usize, d: f64, rest: f64) -> f64 {
+        self.link_strength(a, b) * (d - rest).max(0.0).powi(2)
+    }
+
+    /// Change in tether energy when `x` moves from body `a` to body `b`.
+    fn tether_delta(&self, x: &[f64; D], a: usize, b: usize) -> f64 {
+        let moved = |id: usize, sign: f64| -> [f64; D] {
+            let body = &self.bodies[id];
+            let v = (body.volume + sign).max(1.0);
+            std::array::from_fn(|d| (body.sum[d] + sign * x[d]) / v)
+        };
+        let (a1, b1) = (moved(a, -1.0), moved(b, 1.0));
+        let mut total = 0.0;
+        for (id, new, skip) in [(a, &a1, usize::MAX), (b, &b1, a)] {
+            let old = self.bodies[id].centroid();
+            for &(other, rest) in &self.bodies[id].links {
+                let other = other as usize;
+                if other == skip {
+                    continue;
+                }
+                let there = self.bodies[other].centroid();
+                let there_new = if other == b && id == a { b1 } else { there };
+                let gap =
+                    |p: &[f64; D], q: &[f64; D]| norm::<D>(&std::array::from_fn(|d| p[d] - q[d]));
+                total += self.tether(id, other, gap(new, &there_new), rest)
+                    - self.tether(id, other, gap(&old, &there), rest);
+            }
+        }
+        total
+    }
+
+    fn delta(&self, q: usize, x: &[f64; D], a: usize, b: usize) -> (f64, f64, f64) {
+        let shared = self.model.shared();
+        let (mut e, mut da, mut db) = (0.0, 0.0, 0.0);
+        for &(o, off, w) in &self.stencil {
+            let n = self.sites[Self::step(q, off)] as usize;
+            let y: [f64; D] = std::array::from_fn(|d| x[d] + o[d]);
+            if n == a {
+                da += w;
+            } else {
+                da -= w;
+                e -= w * self.contact(a, x, n, &y);
+            }
+            if n == b {
+                db -= w;
+            } else {
+                db += w;
+                e += w * self.contact(b, x, n, &y);
+            }
+        }
+        for (id, dv, di) in [(a, -1.0, da), (b, 1.0, db)] {
+            let body = &self.bodies[id];
+            let stretch = dv * (dv + 2.0 * (body.volume - body.volume_target));
+            match body.kind {
+                Kind::Cell => {
+                    e += self.p(id).lambda_volume * stretch
+                        + self.p(id).lambda_interface
+                            * di
+                            * (di + 2.0 * (body.interface - body.interface_target));
+                }
+                Kind::Lumen => e += shared.lambda_lumen * stretch,
+                Kind::Matrix => {}
+            }
+        }
+        let dt = f64::from(u8::from(b != 0)) - f64::from(u8::from(a != 0));
+        e += shared.matrix_elasticity * dt * (dt + 2.0 * self.tissue_volume);
+        if self.model.any(|t| t.junction_strength) {
+            e += self.tether_delta(x, a, b);
+        }
+        (e, da, db)
+    }
+
+    /// The conservative energy from scratch; the test-suite's reference.
+    pub fn energy(&self) -> f64 {
+        let shared = self.model.shared();
+        let mut e = shared.matrix_elasticity * self.tissue_volume.powi(2);
+        let inside =
+            |x: &[f64; D]| (0..D).all(|d| x[d] >= PAD as f64 && x[d] < (PAD + self.dims[d]) as f64);
+        for q in 0..self.sites.len() {
+            let x = self.coord(q);
+            if !inside(&x) {
+                continue;
+            }
+            let a = self.sites[q] as usize;
+            for &(o, off, w) in &self.stencil {
+                let n = self.sites[Self::step(q, off)] as usize;
+                if n != a {
+                    let y: [f64; D] = std::array::from_fn(|d| x[d] + o[d]);
+                    // Interior pairs are met from both ends, border pairs once.
+                    let share = if inside(&y) { 0.5 } else { 1.0 };
+                    e += share * w * self.contact(a, &x, n, &y);
+                }
+            }
+        }
+        for (id, b) in self.bodies.iter().enumerate().filter(|(_, b)| b.alive) {
+            match b.kind {
+                Kind::Cell => {
+                    e += self.p(id).lambda_volume * (b.volume - b.volume_target).powi(2)
+                        + self.p(id).lambda_interface * (b.interface - b.interface_target).powi(2);
+                }
+                Kind::Lumen => e += shared.lambda_lumen * (b.volume - b.volume_target).powi(2),
+                Kind::Matrix => {}
+            }
+            let here = b.centroid();
+            for &(o, rest) in b.links.iter().filter(|l| l.0 as usize > id) {
+                let there = self.bodies[o as usize].centroid();
+                e += self.tether(
+                    id,
+                    o as usize,
+                    norm::<D>(&std::array::from_fn(|d| here[d] - there[d])),
+                    rest,
+                );
+            }
+        }
+        e
+    }
+
+    // ---- bookkeeping ----------------------------------------------------
+
+    fn refresh_interface(&mut self, q: usize) {
+        let x = self.coord(q);
+        let interior =
+            (0..D).all(|d| (x[d] as usize) >= PAD && (x[d] as usize) < PAD + self.dims[d]);
+        let member = interior
+            && self
+                .faces
+                .iter()
+                .any(|&o| self.sites[Self::step(q, o)] != self.sites[q]);
+        self.interface.set(q, member);
+    }
+
+    fn commit(&mut self, q: usize, x: &[f64; D], a: usize, b: usize, da: f64, db: f64) {
+        for (id, s, di) in [(a, -1.0, da), (b, 1.0, db)] {
+            if id != 0 {
+                let body = &mut self.bodies[id];
+                body.volume += s;
+                body.interface += di;
+                for d in 0..D {
+                    body.sum[d] += s * x[d];
+                }
+                self.tissue_volume += s;
+            }
+        }
+        self.sites[q] = b as u32;
+        self.refresh_interface(q);
+        for k in 0..self.faces.len() {
+            self.refresh_interface(Self::step(q, self.faces[k]));
+        }
+        if b != 0 && (0..D).any(|d| x[d] as usize <= PAD || x[d] as usize + 1 >= PAD + self.dims[d])
+        {
+            self.touched_edge = true;
+        }
+    }
+
+    /// Reassign a site outside the Monte Carlo rule (division, nucleation).
+    fn put(&mut self, q: usize, b: usize) {
+        let a = self.sites[q] as usize;
+        if a != b {
+            let (da, db) = self.interface_deltas(q, a, b);
+            let x = self.coord(q);
+            self.commit(q, &x, a, b, da, db);
+        }
+    }
+
+    /// The sites of `id` face-connected to `start`.
+    fn flood(&mut self, start: usize, id: usize) -> Vec<usize> {
+        let id = id as u32;
+        if self.sites[start] != id {
+            return Vec::new();
+        }
+        let mut found = vec![start];
+        self.sites[start] |= MARK;
+        let mut head = 0;
+        while head < found.len() {
+            let q = found[head];
+            head += 1;
+            for &o in &self.faces {
+                let n = Self::step(q, o);
+                if self.sites[n] == id {
+                    self.sites[n] |= MARK;
+                    found.push(n);
+                }
+            }
+        }
+        for &q in &found {
+            self.sites[q] &= !MARK;
+        }
+        found
+    }
+
+    fn pattern(&self, q: usize) -> u32 {
+        let id = self.sites[q];
+        self.shell.iter().enumerate().fold(0, |m, (i, &o)| {
+            m | (u32::from(self.sites[Self::step(q, o)] == id) << i)
+        })
+    }
+
+    /// Cells keep their topology; lumens only have to stay in one piece.
+    fn may_lose(&self, q: usize) -> bool {
+        let body = &self.bodies[self.sites[q] as usize];
+        match body.kind {
+            Kind::Matrix => true,
+            Kind::Lumen => body.volume <= 1.0 || self.checker.stays_connected(self.pattern(q)),
+            Kind::Cell if D == 2 => self.table_2d.is_simple(self.pattern(q) as u8),
+            Kind::Cell => simple_point_table_3d().is_simple(self.pattern(q)),
+        }
+    }
+
+    // ---- Monte Carlo ----------------------------------------------------
+
+    /// Geometric mean of activity over `q` and its face neighbours, restricted
+    /// to sites of `q`'s owner (`energy::ActTerm`'s convention).
+    fn activity(&self, q: usize, max_act: f64) -> f64 {
+        let owner = self.sites[q];
+        let (mut product, mut count) = (1.0, 0.0);
+        for n in std::iter::once(q).chain(self.faces.iter().map(|&o| Self::step(q, o))) {
+            if self.sites[n] == owner {
+                let age = self.mcs.saturating_sub(u64::from(self.copied_at[n])) as f64;
+                product *= (max_act - age).max(0.0);
+                count += 1.0;
+            }
+        }
+        f64::powf(product, 1.0 / count)
+    }
+
+    /// Whether giving site `q` to `b` would join two lumens.
+    fn joins_lumens(&self, q: usize, b: usize) -> bool {
+        self.bodies[b].kind == Kind::Lumen
+            && self.faces.iter().any(|&o| {
+                let n = self.sites[Self::step(q, o)] as usize;
+                n != b && self.bodies[n].kind == Kind::Lumen
+            })
+    }
+
+    /// Whether lumen `b` taking site `q` from `a` would tear a sealed wall.
+    fn tears_wall(&self, q: usize, a: usize, b: usize) -> bool {
+        let sealed = match self.bodies[a].kind {
+            Kind::Cell => !self.bodies[a].dying && self.p(a).seals_lumens > 0.5,
+            // A pocket of matrix trapped in the wall counts as wall.
+            Kind::Matrix => self.model.any(|t| t.seals_lumens),
+            Kind::Lumen => false,
+        };
+        sealed && self.joins_lumens(q, b)
+    }
+
+    fn attempt(&mut self, q: usize) {
+        let source = Self::step(q, self.faces[self.rng.gen_range(0..self.faces.len())]);
+        let (a, b) = (self.sites[q] as usize, self.sites[source] as usize);
+        // A nucleus is stiff: neighbours cannot eat into it.
+        if a == b || self.nuclei[q] != 0 {
+            return;
+        }
+        if self.bodies[a].kind == Kind::Cell && self.bodies[a].volume <= 1.0 {
+            return;
+        }
+        let x = self.coord(q);
+        let (mut e, da, db) = self.delta(q, &x, a, b);
+        if self.bodies[b].kind == Kind::Cell && self.p(b).lambda_act > 0.0 {
+            let (strength, max) = (self.p(b).lambda_act, self.p(b).max_act);
+            e -= strength / max * (self.activity(source, max) - self.activity(q, max));
+        }
+        for (cell, sign) in [(b, -1.0), (a, 1.0)] {
+            let body = &self.bodies[cell];
+            if body.pull != [0.0; D] {
+                let c = body.centroid();
+                e += sign * (0..D).map(|d| body.pull[d] * (x[d] - c[d])).sum::<f64>();
+            }
+        }
+        if e > 0.0 && self.rng.gen::<f64>() >= (-e).exp() {
+            return;
+        }
+        // Checked last because it is needed only for moves that would pass.
+        if self.may_lose(q) && !self.tears_wall(q, a, b) {
+            self.commit(q, &x, a, b, da, db);
+            if let Some(t) = self.copied_at.get_mut(q) {
+                *t = self.mcs as u32;
+            }
+        }
+    }
+
+    /// One MCS: `Binomial(N, |E|/N)` attempts drawn from the interface set,
+    /// which is the uniform chain with its null attempts removed.
+    pub fn sweep(&mut self) {
+        let n = self.n_sites();
+        if self.model.shared().uniform_proposal > 0.5 {
+            for _ in 0..n as u64 {
+                let q = (0..D)
+                    .map(|d| (PAD + self.rng.gen_range(0..self.dims[d])) * self.strides[d])
+                    .sum();
+                self.attempt(q);
+            }
+            self.attempts += n as u64;
+        } else {
+            let p = (self.interface.list.len() as f64 / n).min(1.0);
+            let k = Binomial::new(n as u64, p)
+                .expect("p is in [0, 1]")
+                .sample(&mut self.rng);
+            for _ in 0..k {
+                let i = self.rng.gen_range(0..self.interface.list.len());
+                self.attempt(self.interface.list[i] as usize);
+            }
+            self.attempts += k;
+        }
+        self.mcs += 1;
+    }
+
+    // ---- between sweeps -------------------------------------------------
+
+    fn refresh_targets(&mut self, id: usize) {
+        let p = &self.model.types[self.bodies[id].type_index];
+        let b = &mut self.bodies[id];
+        let v = b.volume_target;
+        let pi = std::f64::consts::PI;
+        let round = if D == 2 {
+            2.0 * (pi * v).sqrt()
+        } else {
+            pi.cbrt() * (6.0 * v).powf(2.0 / 3.0)
+        };
+        let excess =
+            p.interface_excess + (p.interface_excess_mature - p.interface_excess) * b.maturity;
+        b.interface_target = CONTACT_NORM * round * excess;
+    }
+
+    fn draw_growth(&mut self, id: usize) {
+        let spread = (1.0 + self.p(id).cycle_noise * self.gauss()).max(0.5);
+        self.bodies[id].growth = self.bodies[id].birth_volume / (self.p(id).cycle_mcs * spread);
+    }
+
+    /// Lumens that meet become one.
+    fn fuse_lumens(&mut self) {
+        loop {
+            let pair = self.interface.list.iter().find_map(|&q| {
+                let a = self.sites[q as usize] as usize;
+                (self.bodies[a].kind == Kind::Lumen)
+                    .then(|| {
+                        self.faces.iter().find_map(|&o| {
+                            let b = self.sites[Self::step(q as usize, o)] as usize;
+                            (b != a && self.bodies[b].kind == Kind::Lumen)
+                                .then(|| (a, b, Self::step(q as usize, o)))
+                        })
+                    })
+                    .flatten()
+            });
+            let Some((a, b, start)) = pair else { return };
+            for q in self.flood(start, b) {
+                self.put(q, a);
+            }
+            let gained = self.bodies[b].volume_target;
+            self.bodies[a].volume_target += gained;
+            self.bodies[b].alive = false;
+        }
+    }
+
+    /// Reads contacts off the interface set. Returns shared face counts per
+    /// pair of touching cells, sorted so that runs are reproducible.
+    fn survey(&mut self) -> Vec<((u32, u32), u32)> {
+        let need_pairs =
+            self.model.any(|t| t.polarity_coupling) || self.model.any(|t| t.junction_strength);
+        let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut linings: Vec<(usize, usize)> = Vec::new();
+        let mut attacks: HashMap<(usize, usize), f64> = HashMap::new();
+        let mut cue = vec![[0.0; D]; self.bodies.len()];
+        let mut lumen_cue = vec![[0.0; D]; self.bodies.len()];
+        for b in &mut self.bodies {
+            (b.touches_matrix, b.touches_lumen) = (0.0, 0.0);
+            (b.conductance, b.inflow, b.leak, b.breach) = (0.0, 0.0, 0.0, 0.0);
+        }
+        for i in 0..self.interface.list.len() {
+            let q = self.interface.list[i] as usize;
+            let a = self.sites[q] as usize;
+            if a != 0 {
+                self.bodies[a].anchor = q;
+            }
+            if self.bodies[a].kind == Kind::Lumen {
+                let open = self
+                    .faces
+                    .iter()
+                    .filter(|&&o| self.sites[Self::step(q, o)] == 0);
+                self.bodies[a].breach += open.count() as f64;
+            }
+            if self.bodies[a].kind != Kind::Cell {
+                continue;
+            }
+            let x = self.coord(q);
+            let c = self.bodies[a].centroid();
+            let r: [f64; D] = std::array::from_fn(|d| x[d] - c[d]);
+            let m = norm(&r) + 1e-9;
+            let apical = self.is_apical(a, &x);
+            for k in 0..self.faces.len() {
+                let n = self.sites[Self::step(q, self.faces[k])] as usize;
+                if n == a {
+                    continue;
+                }
+                if self.bodies[n].kind == Kind::Cell
+                    && self.bodies[n].type_index != self.bodies[a].type_index
+                    && !self.bodies[a].dying
+                    && !self.bodies[n].dying
+                    && self.p(a).kill_rate * self.p(n).vulnerability > 0.0
+                {
+                    *attacks.entry((a, n)).or_insert(0.0) += 1.0;
+                }
+                match self.bodies[n].kind {
+                    Kind::Matrix => {
+                        self.bodies[a].touches_matrix += 1.0;
+                        (0..D).for_each(|d| cue[a][d] -= r[d] / m);
+                    }
+                    Kind::Lumen => {
+                        self.bodies[a].touches_lumen += 1.0;
+                        (0..D).for_each(|d| lumen_cue[a][d] += r[d] / m);
+                        if linings.last() != Some(&(a, n)) {
+                            linings.push((a, n));
+                        }
+                        if apical {
+                            let (p, m) = (self.p(a), self.bodies[a].maturity);
+                            let rate = p.pump_rate;
+                            let drive =
+                                p.pump_pressure + (p.pump_pressure_mature - p.pump_pressure) * m;
+                            self.bodies[n].conductance += rate;
+                            self.bodies[n].inflow += rate * drive;
+                        }
+                    }
+                    Kind::Cell if need_pairs && a < n => {
+                        *pairs.entry((a as u32, n as u32)).or_insert(0) += 1;
+                    }
+                    Kind::Cell => {}
+                }
+            }
+        }
+        linings.sort_unstable();
+        linings.dedup();
+        for (cell, lumen) in linings {
+            self.bodies[lumen].leak += self.p(cell).leak_rate;
+        }
+        let mut attacks: Vec<_> = attacks.into_iter().collect();
+        attacks.sort_unstable_by_key(|a| a.0);
+        self.strike(&attacks);
+        let mut pairs: Vec<_> = pairs.into_iter().collect();
+        pairs.sort_unstable();
+        self.turn(&cue, &lumen_cue, &pairs);
+        pairs
+    }
+
+    /// Damage done over one update. A killer splits its strength over its
+    /// contacts by area; `attacks` holds `((killer, target), faces)`.
+    fn strike(&mut self, attacks: &[((usize, usize), f64)]) {
+        self.bodies.iter_mut().for_each(|b| b.target_faces = 0.0);
+        for &((killer, _), faces) in attacks {
+            self.bodies[killer].target_faces += faces;
+        }
+        let dt = self.model.shared().update_every;
+        let strength: Vec<f64> = (0..self.bodies.len())
+            .map(|id| {
+                let (p, b) = (self.p(id), &self.bodies[id]);
+                let mut rate = p.kill_rate * self.vigour(id);
+                if p.kill_faces > 0.0 {
+                    rate /= 1.0 + b.target_faces / p.kill_faces;
+                }
+                rate
+            })
+            .collect();
+        for &((killer, target), faces) in attacks {
+            let hit = dt * faces * strength[killer] * self.p(target).vulnerability;
+            self.bodies[target].damage += hit;
+            self.bodies[killer].dealt += hit;
+        }
+    }
+
+    /// Share of a killer's strength that is left.
+    fn vigour(&self, id: usize) -> f64 {
+        let capacity = self.p(id).kill_capacity;
+        if capacity > 0.0 {
+            (1.0 - self.bodies[id].dealt / capacity).max(0.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Point each migrating cell up the attractant gradient. The field is the
+    /// steady state of secretion, diffusion and decay around point sources at
+    /// the cell centroids; it ignores obstacles, and 2D runs read it as a
+    /// slice of a 3D field.
+    fn smell(&mut self) {
+        if !self.model.any(|t| t.chemotaxis) {
+            return;
+        }
+        let shared = self.model.shared();
+        let (range, half) = (shared.attractant_range, shared.attractant_half);
+        let cell = |b: &&Body<D>| b.alive && b.kind == Kind::Cell;
+        let sources: Vec<([f64; D], f64)> = self
+            .bodies
+            .iter()
+            .filter(cell)
+            .map(|b| {
+                let p = &self.model.types[b.type_index];
+                (b.centroid(), p.secretion + p.alarm * b.damage.min(1.0))
+            })
+            .filter(|s| s.1 > 0.0)
+            .collect();
+        for id in 1..self.bodies.len() {
+            let strength = self.p(id).chemotaxis;
+            let b = &mut self.bodies[id];
+            b.pull = [0.0; D];
+            if strength == 0.0 || b.dying || !cell(&&*b) {
+                continue;
+            }
+            let (at, mut level, mut slope) = (b.centroid(), 0.0, [0.0; D]);
+            for (from, s) in &sources {
+                let gap: [f64; D] = std::array::from_fn(|d| from[d] - at[d]);
+                let r = norm(&gap).max(1.0);
+                let c = s * (-r / range).exp() / r;
+                level += c;
+                (0..D).for_each(|d| slope[d] += c * (1.0 / range + 1.0 / r) * gap[d] / r);
+            }
+            // Relative gradient across one cell, so far-off cells sense less.
+            let radius = Self::radius(b.birth_volume.max(1.0));
+            let sensed = slope.map(|g| range * g / (level + half));
+            let cap = norm(&sensed).max(1.0);
+            b.pull = sensed.map(|g| strength * g / cap / radius);
+        }
+    }
+
+    /// Polarity: away from matrix, towards lumen, aligned with neighbours.
+    fn turn(&mut self, cue: &[[f64; D]], lumen_cue: &[[f64; D]], pairs: &[((u32, u32), u32)]) {
+        let dt = self.model.shared().update_every;
+        let mut pull = vec![([0.0; D], 0.0); self.bodies.len()];
+        if self.model.any(|t| t.polarity_coupling) {
+            for &((a, b), area) in pairs {
+                let (a, b, w) = (a as usize, b as usize, f64::from(area));
+                for d in 0..D {
+                    pull[a].0[d] += w * self.bodies[b].polarity[d];
+                    pull[b].0[d] += w * self.bodies[a].polarity[d];
+                }
+                pull[a].1 += w;
+                pull[b].1 += w;
+            }
+        }
+        for id in 1..self.bodies.len() {
+            if !self.bodies[id].alive || self.bodies[id].kind != Kind::Cell {
+                continue;
+            }
+            let noise: [f64; D] = std::array::from_fn(|_| self.gauss());
+            let b = &mut self.bodies[id];
+            let p = &self.model.types[b.type_index];
+            if p.polarity_cue < 0.5 {
+                let wander = 0.03 * dt.sqrt() * 0.8;
+                (0..D).for_each(|d| b.polarity[d] += wander * noise[d]);
+                let m = norm(&b.polarity) + 1e-9;
+                (0..D).for_each(|d| b.polarity[d] *= 0.8 / m);
+                continue;
+            }
+            let mut target = [0.0; D];
+            for d in 0..D {
+                target[d] += cue[id][d] / b.touches_matrix.max(1.0)
+                    + lumen_cue[id][d] / b.touches_lumen.max(1.0);
+            }
+            let m = norm(&target).max(1.0);
+            let free = b.touches_matrix == 0.0 && b.touches_lumen == 0.0;
+            let rate = dt
+                * if free {
+                    p.polarity_decay
+                } else {
+                    p.polarity_rate
+                };
+            for d in 0..D {
+                let mut turn = rate.min(1.0) * (target[d] / m - b.polarity[d]);
+                if pull[id].1 > 0.0 {
+                    let k = (dt * p.polarity_coupling).min(1.0);
+                    turn += k * (pull[id].0[d] / pull[id].1 - b.polarity[d]);
+                }
+                b.polarity[d] += turn + p.polarity_noise * dt.sqrt() * noise[d];
+            }
+        }
+    }
+
+    fn grow_divide_die(&mut self) {
+        let dt = self.model.shared().update_every;
+        for id in 1..self.bodies.len() {
+            if !self.bodies[id].alive || self.bodies[id].kind != Kind::Cell {
+                continue;
+            }
+            let growing = if self.p(id).antigen_driven > 0.5 {
+                self.bodies[id].target_faces > 0.0 && self.vigour(id) > 0.0
+            } else {
+                !self.growth_stopped && self.n_cells < self.max_cells
+            };
+            let hazard = self.p(id).death_rate * dt;
+            let aged = hazard > 0.0 && self.rng.gen::<f64>() < hazard;
+            let b = &mut self.bodies[id];
+            let p = &self.model.types[b.type_index];
+            b.dying |= aged;
+            if p.mature_mcs > 0.0 {
+                if b.touches_lumen > 0.0 {
+                    b.lining_mcs += dt;
+                }
+                b.maturity = ((b.lining_mcs - p.mature_delay) / p.mature_mcs).clamp(0.0, 1.0);
+            }
+            b.detached_mcs = if b.touches_matrix > 0.0 {
+                0.0
+            } else {
+                b.detached_mcs + dt
+            };
+            b.damage = (b.damage - dt * p.repair_rate).max(0.0);
+            b.dying |= b.damage >= 1.0 || (p.shed_mcs > 0.0 && b.detached_mcs > p.shed_mcs);
+            let growing = growing && p.divides > 0.5;
+            if b.dying {
+                b.volume_target = (b.volume_target - dt * b.birth_volume / 400.0).max(0.0);
+                if b.volume <= 0.15 * b.birth_volume {
+                    self.remove(id);
+                } else {
+                    self.refresh_targets(id);
+                }
+                continue;
+            }
+            if growing && b.volume > p.growth_min_fill * b.volume_target {
+                b.volume_target = (b.volume_target + dt * b.growth).min(2.0 * b.birth_volume);
+            }
+            let ready = growing
+                && b.volume_target >= 2.0 * b.birth_volume
+                && b.volume > 1.7 * b.birth_volume;
+            self.refresh_targets(id);
+            if ready {
+                self.divide(id);
+            }
+        }
+    }
+
+    /// Hand a dying cell's last sites to whatever surrounds them.
+    fn remove(&mut self, id: usize) {
+        let mut left = self.flood(self.bodies[id].anchor, id);
+        while !left.is_empty() {
+            let before = left.len();
+            left.retain(|&q| {
+                let heir = self
+                    .faces
+                    .iter()
+                    .map(|&o| self.sites[Self::step(q, o)] as usize)
+                    .find(|&n| n != id);
+                if let Some(n) = heir {
+                    self.nuclei[q] = 0;
+                    self.put(q, n);
+                }
+                heir.is_none()
+            });
+            if left.len() == before {
+                break;
+            }
+        }
+        self.bodies[id].alive = false;
+        self.n_cells -= 1;
+        self.deaths[self.bodies[id].type_index] += 1;
+    }
+
+    /// Place visitors in the matrix around the tissue, evenly over directions
+    /// and as close as they fit. Growth stops when they arrive.
+    fn recruit(&mut self, type_index: usize, count: usize) {
+        self.growth_stopped = true;
+        let volume = self.model.types[type_index].target_volume;
+        let reach = Self::radius(volume);
+        let tissue = |sim: &Self| -> [f64; D] {
+            let mut sum = [0.0; D];
+            for b in sim.bodies.iter().filter(|b| b.alive) {
+                (0..D).for_each(|d| sum[d] += b.sum[d] / sim.tissue_volume);
+            }
+            sum
+        };
+        let centre = tissue(self);
+        let mut placed = 0;
+        let mut tries = 0;
+        while placed < count && tries < 50 * count {
+            tries += 1;
+            let dir: [f64; D] = std::array::from_fn(|_| self.gauss());
+            let m = norm(&dir) + 1e-9;
+            // Walk out until a whole ball fits with a small gap.
+            let mut r = 0.0;
+            let spot = loop {
+                r += 1.0;
+                let at: [f64; D] = std::array::from_fn(|d| centre[d] + dir[d] / m * r);
+                let margin = reach + 2.0;
+                if (0..D).any(|d| {
+                    at[d] - margin < PAD as f64 || at[d] + margin >= (PAD + self.dims[d]) as f64
+                }) {
+                    break None;
+                }
+                let ball = self.ball(&at, margin);
+                if ball.iter().all(|&q| self.sites[q] == 0) {
+                    break Some(at);
+                }
+            };
+            let Some(at) = spot else { continue };
+            let id = self.bodies.len();
+            let mut body = Body::new(Kind::Cell);
+            body.type_index = type_index;
+            body.birth_volume = volume;
+            body.volume_target = volume;
+            self.bodies.push(body);
+            self.n_cells += 1;
+            self.draw_growth(id);
+            self.refresh_targets(id);
+            for q in self.ball(&at, reach) {
+                self.put(q, id);
+                self.bodies[id].anchor = q;
+                if let Some(t) = self.copied_at.get_mut(q) {
+                    *t = self.mcs as u32;
+                }
+            }
+            placed += 1;
+        }
+    }
+
+    fn ball(&self, at: &[f64; D], reach: f64) -> Vec<usize> {
+        let span = 2 * reach.ceil() as usize + 1;
+        (0..span.pow(D as u32))
+            .filter_map(|k| {
+                let mut rest = k;
+                let x: [f64; D] = std::array::from_fn(|d| {
+                    let c = (rest % span) as f64 - reach.ceil() + at[d].round();
+                    rest /= span;
+                    c
+                });
+                let gap = norm::<D>(&std::array::from_fn(|d| x[d] - at[d]));
+                (gap <= reach).then(|| (0..D).map(|d| x[d] as usize * self.strides[d]).sum())
+            })
+            .collect()
+    }
+
+    /// A daughter's type, drawn from its mother's row of the fate matrix.
+    fn draw_fate(&mut self, mother: usize) -> usize {
+        let row = &self.model.fate[mother];
+        if row
+            .iter()
+            .enumerate()
+            .all(|(t, &p)| t == mother || p == 0.0)
+        {
+            return mother;
+        }
+        let mut u = self.rng.gen::<f64>();
+        for (t, &p) in row.iter().enumerate() {
+            u -= p;
+            if u < 0.0 {
+                return t;
+            }
+        }
+        mother
+    }
+
+    fn divide(&mut self, id: usize) {
+        let p = self.p(id).clone();
+        let mut axis: [f64; D] = std::array::from_fn(|_| self.gauss());
+        let pol = self.bodies[id].polarity;
+        let strength = norm(&pol);
+        if p.division_noise < 9.0 && strength > 0.2 {
+            // Daughters separate within the sheet, across the apicobasal axis.
+            let along: f64 = (0..D).map(|d| axis[d] * pol[d] / strength).sum();
+            (0..D).for_each(|d| axis[d] -= along * pol[d] / strength);
+            let m = norm(&axis) + 1e-12;
+            let tilt = p.division_noise * self.gauss();
+            (0..D)
+                .for_each(|d| axis[d] = axis[d] / m * tilt.cos() + pol[d] / strength * tilt.sin());
+        }
+        let m = norm(&axis) + 1e-12;
+        let centre = self.bodies[id].centroid();
+        let sites = self.flood(self.bodies[id].anchor, id);
+        let child = self.bodies.len();
+        let mut body = Body::new(Kind::Cell);
+        body.parent = id as u32;
+        body.dealt = self.bodies[id].dealt;
+        body.pull = self.bodies[id].pull;
+        body.type_index = self.bodies[id].type_index;
+        (body.polarity, body.maturity) = (pol, self.bodies[id].maturity);
+        (body.lining_mcs, body.detached_mcs) =
+            (self.bodies[id].lining_mcs, self.bodies[id].detached_mcs);
+        self.bodies.push(body);
+        self.n_cells += 1;
+        for &q in &sites {
+            let x = self.coord(q);
+            if (0..D)
+                .map(|d| (x[d] - centre[d]) * axis[d] / m)
+                .sum::<f64>()
+                > 0.0
+            {
+                self.put(q, child);
+            }
+        }
+        // A bent cell can be cut into more than two pieces. Each daughter
+        // keeps its largest; strays join the sister.
+        for (me, sister) in [(id, child), (child, id)] {
+            let mut best: Vec<usize> = Vec::new();
+            let mut strays = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for &q in &sites {
+                if self.sites[q] as usize == me && !seen.contains(&q) {
+                    let piece = self.flood(q, me);
+                    seen.extend(piece.iter().copied());
+                    if piece.len() > best.len() {
+                        strays.append(&mut best);
+                        best = piece;
+                    } else {
+                        strays.extend(piece);
+                    }
+                }
+            }
+            for q in strays {
+                self.put(q, sister);
+            }
+            if let Some(&q) = best.first() {
+                self.bodies[me].anchor = q;
+            }
+        }
+        let mother = self.bodies[id].birth_volume;
+        let mother_type = self.bodies[id].type_index;
+        for me in [id, child] {
+            let inherited = 0.5 * (mother / p.target_volume).ln();
+            let fresh = 0.75f64.sqrt() * p.size_noise * self.gauss();
+            self.bodies[me].type_index = self.draw_fate(mother_type);
+            self.bodies[me].birth_volume = self.p(me).target_volume * (inherited + fresh).exp();
+            self.bodies[me].volume_target = self.bodies[me].birth_volume;
+            self.draw_growth(me);
+            self.refresh_targets(me);
+        }
+        if p.midbody_polarity > 0.0 && self.bodies[id].touches_lumen == 0.0 {
+            let (a, b) = (self.bodies[id].centroid(), self.bodies[child].centroid());
+            let gap: [f64; D] = std::array::from_fn(|d| b[d] - a[d]);
+            let m = norm(&gap) + 1e-9;
+            for (me, sign) in [(id, 1.0), (child, -1.0)] {
+                for d in 0..D {
+                    let v = &mut self.bodies[me].polarity[d];
+                    *v = (1.0 - p.midbody_polarity) * *v + p.midbody_polarity * sign * gap[d] / m;
+                }
+            }
+        }
+    }
+
+    /// Water follows ions until the pressure matches the osmotic drive.
+    /// Each lumen is driven by the cells that line it.
+    fn pump(&mut self) {
+        let shared = self.model.shared().clone();
+        let (stiff, dt) = (shared.lambda_lumen, shared.update_every);
+        for b in self
+            .bodies
+            .iter_mut()
+            .filter(|b| b.alive && b.kind == Kind::Lumen)
+        {
+            if b.volume < 1.0 {
+                b.alive = false;
+                continue;
+            }
+            let pressure = 2.0 * stiff * (b.volume_target - b.volume);
+            let flow =
+                b.inflow - (b.conductance + b.leak) * pressure - shared.breach_leak * b.breach;
+            b.volume_target = (b.volume_target + dt * flow).max(0.0);
+        }
+    }
+
+    /// A lumen opens where two cells press apical faces together and neither
+    /// has one yet.
+    fn nucleate(&mut self) {
+        if !self.model.any(|t| t.nucleation_rate) {
+            return;
+        }
+        let dt = self.model.shared().update_every;
+        for i in 0..self.interface.list.len() {
+            let Some(&q) = self.interface.list.get(i) else {
+                break;
+            };
+            let q = q as usize;
+            let a = self.sites[q] as usize;
+            if self.bodies[a].kind != Kind::Cell || self.bodies[a].touches_lumen > 0.0 {
+                continue;
+            }
+            for k in (0..self.faces.len()).step_by(2) {
+                let n = Self::step(q, self.faces[k]);
+                let b = self.sites[n] as usize;
+                if b == a || self.bodies[b].kind != Kind::Cell || self.bodies[b].touches_lumen > 0.0
+                {
+                    continue;
+                }
+                // Both cells have to be able to make a lumen.
+                let chance = dt * self.p(a).nucleation_rate.min(self.p(b).nucleation_rate);
+                if self.rng.gen::<f64>() >= chance
+                    || self.nuclei[q] != 0
+                    || self.bodies[a].volume < 0.3 * self.p(a).target_volume
+                    || !self.is_apical(a, &self.coord(q))
+                    || !self.is_apical(b, &self.coord(n))
+                    || !self.may_lose(q)
+                {
+                    continue;
+                }
+                self.open_lumen(q, a, b);
+                break;
+            }
+        }
+    }
+
+    fn open_lumen(&mut self, q: usize, a: usize, b: usize) {
+        let id = self.bodies.len();
+        let mut lumen = Body::new(Kind::Lumen);
+        lumen.volume_target = self.model.shared().lumen_seed_volume;
+        self.bodies.push(lumen);
+        self.put(q, id);
+        self.bodies[id].anchor = q;
+        // A batch of vesicles opens a patch, not a single site.
+        let centre = self.coord(q);
+        let reach = if D == 2 { 10.0 } else { 6.0 };
+        let mut grown = vec![q];
+        let mut head = 0;
+        while head < grown.len() {
+            let s = grown[head];
+            head += 1;
+            for k in 0..self.faces.len() {
+                let n = Self::step(s, self.faces[k]);
+                let owner = self.sites[n] as usize;
+                let x = self.coord(n);
+                let r2: f64 = (0..D).map(|d| (x[d] - centre[d]).powi(2)).sum();
+                if r2 <= reach
+                    && (owner == a || owner == b)
+                    && self.nuclei[n] == 0
+                    && self.may_lose(n)
+                {
+                    self.put(n, id);
+                    grown.push(n);
+                }
+            }
+        }
+        self.bodies[a].touches_lumen = 1.0;
+        self.bodies[b].touches_lumen = 1.0;
+    }
+
+    /// Form tethers where cells share real contact; drop the overstretched.
+    fn update_links(&mut self, pairs: &[((u32, u32), u32)]) {
+        if !self.model.any(|t| t.junction_strength) {
+            return;
+        }
+        let limits: Vec<f64> = pairs
+            .iter()
+            .map(|&((a, b), _)| self.strain_limit(a as usize, b as usize))
+            .collect();
+        for id in 1..self.bodies.len() {
+            let here = self.bodies[id].centroid();
+            let keep: Vec<(u32, f64)> = self.bodies[id]
+                .links
+                .iter()
+                .filter_map(|&(o, _)| {
+                    let other = &self.bodies[o as usize];
+                    if !self.bodies[id].alive || !other.alive {
+                        return None;
+                    }
+                    let there = other.centroid();
+                    let d = norm::<D>(&std::array::from_fn(|k| here[k] - there[k]));
+                    let rest = Self::radius(self.bodies[id].volume) + Self::radius(other.volume);
+                    (d <= self.strain_limit(id, o as usize) * rest).then_some((o, rest))
+                })
+                .collect();
+            self.bodies[id].links = keep;
+        }
+        let enough = if D == 2 { 4 } else { 12 };
+        for (&((a, b), area), limit) in pairs.iter().zip(limits) {
+            let (ia, ib) = (a as usize, b as usize);
+            if area < enough
+                || self.link_strength(ia, ib) <= 0.0
+                || !self.bodies[ia].alive
+                || !self.bodies[ib].alive
+                || self.bodies[ia].links.iter().any(|l| l.0 == b)
+            {
+                continue;
+            }
+            let (ca, cb) = (self.bodies[ia].centroid(), self.bodies[ib].centroid());
+            let rest = Self::radius(self.bodies[ia].volume) + Self::radius(self.bodies[ib].volume);
+            if norm::<D>(&std::array::from_fn(|k| ca[k] - cb[k])) <= limit * rest {
+                self.bodies[ia].links.push((b, rest));
+                self.bodies[ib].links.push((a, rest));
+            }
+        }
+    }
+
+    /// The topology rule lets a cell trail a one-site thread through fluid,
+    /// which no membrane would sustain. Cut threads, keep the largest piece.
+    fn cut_threads(&mut self) {
+        if D == 2 {
+            return;
+        }
+        let mut touched: HashMap<usize, Vec<usize>> = HashMap::new();
+        for q in self.interface.list.clone() {
+            let q = q as usize;
+            let a = self.sites[q] as usize;
+            if self.bodies[a].kind != Kind::Cell
+                || self.nuclei[q] != 0
+                || self.bodies[a].volume < 50.0
+            {
+                continue;
+            }
+            let (mut own, mut fluid, mut heir) = (0, 0, 0);
+            for &o in &self.faces {
+                let n = self.sites[Self::step(q, o)] as usize;
+                if n == a {
+                    own += 1;
+                } else if self.bodies[n].kind != Kind::Cell {
+                    fluid += 1;
+                    heir = n;
+                }
+            }
+            if own <= 2 && fluid >= 3 && !self.joins_lumens(q, heir) {
+                self.put(q, heir);
+                let around = self.faces.iter().map(|&o| Self::step(q, o));
+                touched.entry(a).or_default().extend(around);
+            }
+        }
+        let mut cells: Vec<_> = touched.into_iter().collect();
+        cells.sort_unstable();
+        for (a, starts) in cells {
+            let mut pieces: Vec<Vec<usize>> = Vec::new();
+            for s in starts {
+                if self.sites[s] as usize == a && !pieces.iter().any(|p| p.contains(&s)) {
+                    let piece = self.flood(s, a);
+                    pieces.push(piece);
+                }
+            }
+            pieces.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            for piece in pieces.iter().skip(1) {
+                let mut around: Vec<usize> = Vec::new();
+                for &q in piece {
+                    for &o in &self.faces {
+                        let n = self.sites[(q as isize + o) as usize] as usize;
+                        if n != a && !around.contains(&n) {
+                            around.push(n);
+                        }
+                    }
+                }
+                let mut heir = around.first().copied();
+                let is = |n: usize, k: Kind| self.bodies[n].kind == k;
+                let cell = around.iter().copied().find(|&n| is(n, Kind::Cell));
+                let between = around.iter().filter(|&&n| is(n, Kind::Lumen)).count() > 1;
+                // This is housekeeping and must not open a wall: a scrap
+                // between two lumens goes to a cell or stays in place.
+                if between && cell.is_none() {
+                    continue;
+                }
+                if between || self.p(a).seals_lumens > 0.5 {
+                    heir = cell.or(heir);
+                }
+                for &q in piece {
+                    self.nuclei[q] = 0;
+                    self.put(q, heir.unwrap_or(0));
+                }
+            }
+            if let Some(&q) = pieces.first().and_then(|p| p.first()) {
+                self.bodies[a].anchor = q;
+            }
+        }
+    }
+
+    /// Nuclei: a stiff, rounded compartment pulled towards the basal side.
+    fn move_nuclei(&mut self) {
+        let dt = self.model.shared().update_every;
+        for id in 1..self.bodies.len() {
+            if !self.bodies[id].alive || self.bodies[id].kind != Kind::Cell {
+                continue;
+            }
+            let p = self.p(id).clone();
+            if p.nucleus_fraction <= 0.0 {
+                continue;
+            }
+            let sites = self.flood(self.bodies[id].anchor, id);
+            if sites.is_empty() {
+                continue;
+            }
+            let centre = self.bodies[id].centroid();
+            let mut size: f64 = sites.iter().map(|&q| f64::from(self.nuclei[q])).sum();
+            if size < 4.0 {
+                let gap = |q: usize| {
+                    let x = self.coord(q);
+                    norm::<D>(&std::array::from_fn(|d| x[d] - centre[d]))
+                };
+                let seed = *sites
+                    .iter()
+                    .min_by(|&&a, &&b| gap(a).total_cmp(&gap(b)))
+                    .expect("non-empty");
+                for q in
+                    std::iter::once(seed).chain(self.faces.iter().map(|&o| Self::step(seed, o)))
+                {
+                    if self.sites[q] as usize == id && self.nuclei[q] == 0 {
+                        self.nuclei[q] = 1;
+                        size += 1.0;
+                    }
+                }
+            }
+            let target = p.nucleus_fraction * self.bodies[id].volume;
+            let pol = self.bodies[id].polarity;
+            let strength = norm(&pol);
+            for _ in 0..(sites.len() as f64 * dt) as usize {
+                let q = sites[self.rng.gen_range(0..sites.len())];
+                let s = Self::step(q, self.faces[self.rng.gen_range(0..self.faces.len())]);
+                if self.sites[s] as usize != id || self.nuclei[s] == self.nuclei[q] {
+                    continue;
+                }
+                let sign = if self.nuclei[q] == 0 { 1.0 } else { -1.0 };
+                let mut e = 0.0;
+                for &(_, o, w) in &self.stencil {
+                    let n = Self::step(q, o);
+                    e += w * if self.sites[n] as usize != id {
+                        p.nucleus_wall
+                    } else if self.nuclei[n] != 0 {
+                        -p.nucleus_tension
+                    } else {
+                        p.nucleus_tension
+                    };
+                }
+                if strength > 0.2 {
+                    let x = self.coord(q);
+                    let along: f64 = (0..D).map(|d| (x[d] - centre[d]) * pol[d] / strength).sum();
+                    e += p.nucleus_basal * along;
+                }
+                let cost = sign * e + p.nucleus_lambda * (1.0 + 2.0 * sign * (size - target));
+                if (sign < 0.0 && size <= 4.0)
+                    || (cost > 0.0 && self.rng.gen::<f64>() >= (-cost).exp())
+                {
+                    continue;
+                }
+                self.nuclei[q] = u8::from(sign > 0.0);
+                size += sign;
+            }
+            self.bodies[id].nucleus = size;
+        }
+    }
+
+    /// Everything that happens between blocks of `update_every` sweeps.
+    pub fn update(&mut self) {
+        self.fuse_lumens();
+        let pairs = self.survey();
+        self.grow_divide_die();
+        self.smell();
+        self.pump();
+        self.nucleate();
+        self.update_links(&pairs);
+        if (self.mcs / self.model.shared().update_every.max(1.0) as u64) % 5 == 0 {
+            self.cut_threads();
+        }
+        if self.model.any(|t| t.nucleus_fraction) {
+            // Anchors may be stale after division and nucleation.
+            for i in 0..self.interface.list.len() {
+                let q = self.interface.list[i] as usize;
+                let a = self.sites[q] as usize;
+                self.bodies[a].anchor = q;
+            }
+            self.move_nuclei();
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot<D> {
+        let (mut lo, mut hi) = (self.dims, [0usize; D]);
+        for &q in &self.interface.list {
+            if self.sites[q as usize] != 0 {
+                let x = self.coord(q as usize);
+                for d in 0..D {
+                    let c = x[d] as usize - PAD;
+                    lo[d] = lo[d].min(c);
+                    hi[d] = hi[d].max(c);
+                }
+            }
+        }
+        let shape: [usize; D] = std::array::from_fn(|d| (hi[d] + 1).saturating_sub(lo[d]));
+        let total = shape.iter().product();
+        let (mut labels, mut nuclei) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        for k in 0..total {
+            let (mut rest, mut flat) = (k, 0);
+            for d in (0..D).rev() {
+                flat += (rest % shape[d] + lo[d] + PAD) * self.strides[d];
+                rest /= shape[d];
+            }
+            labels.push(self.sites[flat]);
+            nuclei.push(self.nuclei[flat]);
+        }
+        let bodies = self
+            .bodies
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, b)| b.alive && b.volume > 0.0)
+            .map(|(i, b)| {
+                let mut b = b.clone();
+                (0..D).for_each(|d| b.sum[d] -= PAD as f64 * b.volume);
+                (i as u32, b)
+            })
+            .collect();
+        Snapshot {
+            mcs: self.mcs,
+            origin: lo,
+            shape,
+            labels,
+            nuclei,
+            bodies,
+        }
+    }
+
+    fn moment(&self) -> Moment {
+        let lumens = self
+            .bodies
+            .iter()
+            .filter(|b| b.alive && b.kind == Kind::Lumen);
+        let mut living = vec![0; self.model.types.len()];
+        for b in &self.bodies {
+            if b.alive && b.kind == Kind::Cell && !b.dying {
+                living[b.type_index] += 1;
+            }
+        }
+        Moment {
+            mcs: self.mcs,
+            cells: self.n_cells,
+            living,
+            deaths: self.deaths.clone(),
+            tissue_volume: self.tissue_volume,
+            lumen_volume: lumens.map(|b| b.volume).sum(),
+        }
+    }
+
+    /// Forget state that belongs to a mechanism the schedule just turned off,
+    /// so that it neither lingers nor comes back stale.
+    fn settle_switched_off(&mut self) {
+        if !self.model.any(|t| t.chemotaxis) {
+            self.bodies.iter_mut().for_each(|b| b.pull = [0.0; D]);
+        }
+        if !self.model.any(|t| t.junction_strength) {
+            self.bodies.iter_mut().for_each(|b| b.links.clear());
+        }
+    }
+
+    pub fn run(&mut self, limits: RunLimits) -> Outcome<D> {
+        self.max_cells = limits.max_cells;
+        let clock = std::time::Instant::now();
+        // Taken first: the schedule edits the model as the run goes.
+        let model_hash = self.model.hash(&self.dims);
+        let mut progress = Progress::new(&self.model);
+        let mut marks = Landmarks::default();
+        let every = self.model.shared().update_every.max(1.0) as u64;
+        let mut stop = limits.max_mcs;
+        let mut full = self.n_cells >= self.max_cells;
+        let mut grown_at = self.mcs;
+        if full {
+            marks.max_cells = Some(self.mcs);
+        }
+        let mut waiting = self.model.recruits.clone();
+        waiting.sort_by_key(|r| std::cmp::Reverse(r.after_mcs));
+        let (mut snapshots, mut history) = (Vec::new(), Vec::new());
+        while self.mcs < stop {
+            if self.mcs % 50 == 0 {
+                history.push(self.moment());
+            }
+            if self.mcs % every == 0 {
+                if progress.advance(&mut self.model, self.mcs, &marks) {
+                    self.settle_switched_off();
+                }
+                self.update();
+            }
+            if !full && self.n_cells >= self.max_cells {
+                full = true;
+                stop = stop.min(self.mcs + limits.tail_mcs);
+                grown_at = self.mcs;
+                marks.max_cells = Some(self.mcs);
+            }
+            while full
+                && waiting
+                    .last()
+                    .is_some_and(|r| self.mcs >= grown_at + r.after_mcs)
+            {
+                let r = waiting.pop().expect("just seen");
+                self.recruit(r.type_index, r.count);
+                marks.recruits.get_or_insert(self.mcs);
+            }
+            self.sweep();
+            if limits.sample_every > 0 && self.mcs % limits.sample_every == 0 {
+                snapshots.push(self.snapshot());
+            }
+        }
+        self.fuse_lumens();
+        if snapshots.last().map(|s: &Snapshot<D>| s.mcs) != Some(self.mcs) {
+            snapshots.push(self.snapshot());
+        }
+        history.push(self.moment());
+        let last = snapshots.last().expect("the final state was just pushed");
+        let mut flags = status::check(last, &history, self.touched_edge, full, limits.tail_mcs);
+        flags.extend(
+            progress
+                .unfinished()
+                .map(|index| Flag::ChangeMissed { index }),
+        );
+        Outcome {
+            flags,
+            history,
+            model_hash,
+            applied_at: progress.started,
+            snapshots,
+            mcs: self.mcs,
+            attempts: self.attempts,
+            touched_edge: self.touched_edge,
+            seconds: clock.elapsed().as_secs_f64(),
+        }
+    }
+}
+
+/// Independent runs in parallel, in input order. Each run's seed is its own,
+/// so results do not depend on scheduling.
+pub fn run_many<const D: usize>(
+    grid: [usize; D],
+    jobs: &[(u64, TissueModel)],
+    limits: RunLimits,
+) -> Result<Vec<Outcome<D>>, String> {
+    use rayon::prelude::*;
+    jobs.par_iter()
+        .map(|(seed, p)| Morphogenesis::new(grid, *seed, p.clone()).map(|mut s| s.run(limits)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: RunLimits = RunLimits {
+        max_mcs: 6000,
+        max_cells: 12,
+        tail_mcs: 500,
+        sample_every: 0,
+    };
+
+    fn quick() -> Params {
+        Params {
+            cycle_mcs: 800.0,
+            junction_strength: 0.05,
+            ..Params::default()
+        }
+    }
+
+    /// Incremental bookkeeping and priced energies against a full rescan.
+    fn assert_consistent<const D: usize>(grid: [usize; D], mut params: Params, mcs: u64) {
+        // With J blind to polarity, H is a function of the labelling alone.
+        params.apical_cos = -1.0;
+        let mut sim = Morphogenesis::<D>::new(grid, 3, TissueModel::single(params)).unwrap();
+        sim.run(RunLimits {
+            max_mcs: mcs,
+            ..LIMITS
+        });
+        assert!(sim.n_cells() > 2, "only {} cells", sim.n_cells());
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let q = sim.interface.list[sim.rng.gen_range(0..sim.interface.list.len())] as usize;
+            let s = Morphogenesis::<D>::step(q, sim.faces[sim.rng.gen_range(0..2 * D)]);
+            let (a, b) = (sim.sites[q] as usize, sim.sites[s] as usize);
+            if a == b || sim.bodies[a].volume < 3.0 {
+                continue;
+            }
+            let x = sim.coord(q);
+            let before = sim.energy();
+            let (e, da, db) = sim.delta(q, &x, a, b);
+            sim.commit(q, &x, a, b, da, db);
+            let after = sim.energy();
+            assert!(
+                (after - before - e).abs() < 1e-6 * before.abs().max(1.0),
+                "{} vs {e}",
+                after - before
+            );
+            checked += 1;
+            if checked == 40 {
+                break;
+            }
+        }
+        assert_eq!(checked, 40);
+        let mut volume = vec![0.0; sim.bodies.len()];
+        sim.sites.iter().for_each(|&s| volume[s as usize] += 1.0);
+        for (id, b) in sim.bodies.iter().enumerate().skip(1) {
+            assert_eq!(volume[id], b.volume, "volume of {id}");
+        }
+        for q in 0..sim.sites.len() {
+            let was = sim.interface.position[q] != u32::MAX;
+            sim.refresh_interface(q);
+            assert_eq!(
+                was,
+                sim.interface.position[q] != u32::MAX,
+                "interface membership of {q}"
+            );
+        }
+    }
+
+    #[test]
+    fn energies_match_a_full_rescan_2d() {
+        assert_consistent([120, 120], quick(), 4000);
+    }
+
+    #[test]
+    fn energies_match_a_full_rescan_3d() {
+        let p = Params {
+            target_volume: 200.0,
+            cycle_mcs: 300.0,
+            lambda_interface: 6e-4,
+            ..quick()
+        };
+        assert_consistent([48, 48, 48], p, 1200);
+    }
+
+    #[test]
+    fn same_seed_same_trajectory() {
+        let run = || {
+            let p = Params {
+                nucleus_fraction: 0.2,
+                polarity_coupling: 0.01,
+                ..quick()
+            };
+            Morphogenesis::<2>::new([140, 140], 9, TissueModel::single(p))
+                .unwrap()
+                .run(LIMITS)
+        };
+        assert_eq!(run().snapshots[0].labels, run().snapshots[0].labels);
+    }
+
+    #[test]
+    fn box_size_does_not_change_the_cost() {
+        let attempts = |n: usize| {
+            let mut s = Morphogenesis::<2>::new([n, n], 1, TissueModel::default()).unwrap();
+            s.run(RunLimits {
+                max_mcs: 500,
+                ..LIMITS
+            })
+            .attempts as f64
+        };
+        let ratio = attempts(400) / attempts(100);
+        assert!((0.9..1.1).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn a_lumen_needs_the_pump() {
+        let lumen = |pump: f64| {
+            let p = Params {
+                pump_pressure: pump,
+                pump_pressure_mature: pump,
+                cycle_mcs: 3000.0,
+                ..Params::default()
+            };
+            let mut s = Morphogenesis::<2>::new([200, 200], 2, TissueModel::single(p)).unwrap();
+            let out = s.run(RunLimits {
+                max_mcs: 14000,
+                max_cells: 10,
+                tail_mcs: 1000,
+                sample_every: 0,
+            });
+            let last = out.snapshots.last().unwrap();
+            last.bodies
+                .iter()
+                .filter(|(_, b)| b.kind == Kind::Lumen)
+                .map(|(_, b)| b.volume)
+                .sum::<f64>()
+        };
+        assert!(lumen(0.7) > 500.0);
+        assert!(lumen(0.0) < 60.0);
+    }
+
+    #[test]
+    fn flat_interfaces_cost_the_same_in_every_direction() {
+        for (wide, limit) in [(true, 0.04), (false, 0.10)] {
+            let s = contact_stencil::<3>(wide);
+            let cost = |n: [f64; 3]| {
+                let m = norm(&n);
+                s.iter()
+                    .map(|(o, w)| {
+                        w * (0..3).map(|d| o[d] as f64 * n[d] / m).sum::<f64>().abs() / 2.0
+                    })
+                    .sum::<f64>()
+            };
+            let c = [
+                cost([1., 0., 0.]),
+                cost([1., 1., 0.]),
+                cost([1., 1., 1.]),
+                cost([2., 1., 0.]),
+            ];
+            let (lo, hi) = c
+                .iter()
+                .fold((f64::MAX, 0f64), |(l, h), &v| (l.min(v), h.max(v)));
+            assert!((hi - lo) / CONTACT_NORM < limit, "{c:?}");
+        }
+    }
+
+    fn two_types() -> TissueModel {
+        let still = Params {
+            cycle_mcs: 1e9,
+            pump_pressure: 0.0,
+            nucleation_rate: 0.0,
+            ..Params::default()
+        };
+        TissueModel::new(vec![("a".into(), still.clone()), ("b".into(), still)])
+    }
+
+    #[test]
+    fn energies_match_a_full_rescan_with_two_types() {
+        let mut m = two_types();
+        for t in &mut m.types {
+            t.apical_cos = -1.0;
+            t.junction_strength = 0.05;
+        }
+        m.types[1].lambda_volume = 0.1;
+        m.types[1].j_cell_matrix = 2.0;
+        m.set_adhesion(0, 1, 5.0);
+        m.founders = (0..14).map(|i| i % 2).collect();
+        let mut sim = Morphogenesis::<2>::new([160, 160], 4, m).unwrap();
+        sim.run(RunLimits {
+            max_mcs: 400,
+            max_cells: 99,
+            tail_mcs: 0,
+            sample_every: 0,
+        });
+        for _ in 0..200 {
+            let q = sim.interface.list[sim.rng.gen_range(0..sim.interface.list.len())] as usize;
+            let s = Morphogenesis::<2>::step(q, sim.faces[sim.rng.gen_range(0..4)]);
+            let (a, b) = (sim.sites[q] as usize, sim.sites[s] as usize);
+            if a != b {
+                let x = sim.coord(q);
+                let before = sim.energy();
+                let (e, da, db) = sim.delta(q, &x, a, b);
+                sim.commit(q, &x, a, b, da, db);
+                assert!((sim.energy() - before - e).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn unlike_types_that_dislike_each_other_sort() {
+        let like = |cross: f64| {
+            let mut m = two_types();
+            m.set_adhesion(0, 1, cross);
+            m.founders = (0..40).map(|i| i % 2).collect();
+            let mut sim = Morphogenesis::<2>::new([220, 220], 4, m).unwrap();
+            let out = sim.run(RunLimits {
+                max_mcs: 6000,
+                max_cells: 40,
+                tail_mcs: 6000,
+                sample_every: 0,
+            });
+            let last = out.snapshots.last().unwrap();
+            let types = last
+                .bodies
+                .iter()
+                .map(|(i, b)| (*i, b.type_index))
+                .collect();
+            let s = summary::summarise(&last.labels, last.shape, &[], &types, 2).unwrap();
+            let n = summary::NAMES.len();
+            s[n + 2] + s[n + 3]
+        };
+        assert!(like(4.0) > like(1.6) + 0.2);
+    }
+
+    #[test]
+    fn act_makes_a_cell_travel() {
+        let travelled = |strength: f64| {
+            let p = Params {
+                lambda_act: strength,
+                max_act: 30.0,
+                cycle_mcs: 1e9,
+                ..Params::default()
+            };
+            (0..4)
+                .map(|seed| {
+                    let mut sim =
+                        Morphogenesis::<2>::new([300, 300], seed, TissueModel::single(p.clone()))
+                            .unwrap();
+                    let from = sim.bodies[1].centroid();
+                    sim.run(RunLimits {
+                        max_mcs: 1500,
+                        max_cells: 2,
+                        tail_mcs: 0,
+                        sample_every: 0,
+                    });
+                    let to = sim.bodies[1].centroid();
+                    norm::<2>(&std::array::from_fn(|d| to[d] - from[d]))
+                })
+                .sum::<f64>()
+        };
+        assert!(travelled(60.0) > 3.0 * travelled(0.0));
+    }
+
+    /// The interface proposal and the whole-box one sample the same chain.
+    #[test]
+    fn both_proposals_agree() {
+        let run = |uniform: f64, seed: u64| {
+            let p = Params {
+                uniform_proposal: uniform,
+                cycle_mcs: 600.0,
+                ..Params::default()
+            };
+            let mut sim = Morphogenesis::<2>::new([90, 90], seed, TissueModel::single(p)).unwrap();
+            sim.run(RunLimits {
+                max_mcs: 1500,
+                max_cells: 4,
+                tail_mcs: 300,
+                sample_every: 0,
+            });
+            let cells = || {
+                sim.bodies
+                    .iter()
+                    .filter(|b| b.alive && b.kind == Kind::Cell)
+            };
+            [
+                cells().map(|b| b.interface).sum::<f64>() / cells().count() as f64,
+                cells().map(|b| b.volume - b.volume_target).sum::<f64>() / cells().count() as f64,
+            ]
+        };
+        let sample = |u: f64| {
+            (0..40)
+                .map(|s| run(u, s + 100 * u as u64))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (sample(0.0), sample(1.0));
+        for k in 0..2 {
+            let stat = |v: &[[f64; 2]]| {
+                let m = v.iter().map(|x| x[k]).sum::<f64>() / v.len() as f64;
+                let var = v.iter().map(|x| (x[k] - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                (m, var / v.len() as f64)
+            };
+            let ((ma, va), (mb, vb)) = (stat(&a), stat(&b));
+            assert!(
+                (ma - mb).abs() < 4.0 * (va + vb).sqrt(),
+                "{k}: {ma} vs {mb}"
+            );
+        }
+    }
+
+    fn attacked(kill_rate: f64) -> Outcome<2> {
+        attacked_by(Params {
+            kill_rate,
+            ..Params::default()
+        })
+    }
+
+    fn attacked_by(traits: Params) -> Outcome<2> {
+        let killer = Params {
+            target_volume: 120.0,
+            divides: traits.antigen_driven,
+            lambda_act: 60.0,
+            max_act: 30.0,
+            vulnerability: 0.0,
+            apical_cos: -1.0,
+            pump_rate: 0.0,
+            leak_rate: 0.0,
+            nucleation_rate: 0.0,
+            ..traits
+        };
+        let body = Params {
+            cycle_mcs: 800.0,
+            ..Params::default()
+        };
+        let mut m = TissueModel::new(vec![("body".into(), body), ("killer".into(), killer)]);
+        m.set_adhesion(0, 1, 0.5);
+        m.recruits = vec![Recruits {
+            type_index: 1,
+            count: 6,
+            after_mcs: 100,
+        }];
+        Morphogenesis::<2>::new([200, 200], 5, m)
+            .unwrap()
+            .run(RunLimits {
+                max_mcs: 9000,
+                max_cells: 12,
+                tail_mcs: 2500,
+                sample_every: 0,
+            })
+    }
+
+    #[test]
+    fn recruits_arrive_and_kill_only_when_armed() {
+        let (armed, unarmed) = (attacked(2e-3), attacked(0.0));
+        let deaths = |o: &Outcome<2>| o.history.last().unwrap().deaths.clone();
+        assert_eq!(deaths(&unarmed), vec![0, 0]);
+        assert_eq!(unarmed.history.last().unwrap().cells, 18);
+        assert!(
+            deaths(&armed)[0] > 0 && deaths(&armed)[1] == 0,
+            "{:?}",
+            deaths(&armed)
+        );
+    }
+
+    #[test]
+    fn sealed_walls_keep_lumens_apart() {
+        let lumens = |seals_lumens: f64| {
+            let mut m = TissueModel::single(Params {
+                target_volume: 450.0,
+                lambda_volume: 0.06,
+                lambda_interface: 6e-4,
+                interface_excess: 1.12,
+                interface_excess_mature: 1.12,
+                j_cell_cell: 1.2,
+                j_cell_cell_mature: 1.2,
+                j_cell_matrix: 1.15,
+                j_cell_matrix_mature: 1.15,
+                j_apical_matrix: 3.0,
+                j_apical_lumen: 0.5,
+                j_apical_lumen_mature: 0.5,
+                j_basolateral_lumen: 3.0,
+                j_lumen_matrix: 15.0,
+                lambda_lumen: 0.01,
+                pump_pressure: 1.4,
+                pump_pressure_mature: 1.4,
+                nucleation_rate: 5e-4,
+                lumen_seed_volume: 70.0,
+                matrix_elasticity: 1e-6,
+                cycle_mcs: 800.0,
+                midbody_polarity: 0.8,
+                polarity_decay: 0.0015,
+                seals_lumens,
+                ..Params::default()
+            });
+            m.founders = vec![0; 4];
+            m.founder_spacing = 2.0;
+            let mut sim = Morphogenesis::<3>::new([110; 3], 31, m).unwrap();
+            sim.run(RunLimits {
+                max_mcs: 8000,
+                max_cells: 60,
+                tail_mcs: 500,
+                sample_every: 0,
+            });
+            let open = |b: &&Body<3>| b.alive && b.kind == Kind::Lumen && b.volume > 250.0;
+            sim.bodies.iter().filter(open).count()
+        };
+        let (sealed, torn) = (lumens(1.0), lumens(0.0));
+        assert!(sealed >= 2 && torn < sealed, "{sealed} vs {torn}");
+    }
+
+    #[test]
+    fn tired_killers_stop() {
+        let spent = |capacity: f64| {
+            let o = attacked_by(Params {
+                kill_rate: 2e-3,
+                kill_capacity: capacity,
+                ..Params::default()
+            });
+            let last = o.snapshots.last().unwrap();
+            let dealt = last.bodies.iter().map(|b| b.1.dealt).fold(0.0, f64::max);
+            (dealt, *o.history.last().unwrap().deaths.first().unwrap())
+        };
+        let ((dealt, tired), (_, fresh)) = (spent(0.5), spent(0.0));
+        assert!(dealt <= 0.5 + 1e-3, "{dealt}");
+        assert!(tired < fresh, "{tired} vs {fresh}");
+    }
+
+    #[test]
+    fn killers_multiply_only_on_contact_and_can_die() {
+        let killers = |touch: bool, death_rate: f64| {
+            let o = attacked_by(Params {
+                kill_rate: if touch { 1e-5 } else { 0.0 },
+                antigen_driven: 1.0,
+                divides: 1.0,
+                cycle_mcs: 500.0,
+                death_rate,
+                ..Params::default()
+            });
+            o.history.last().unwrap().living[1]
+        };
+        assert_eq!(killers(false, 0.0), 6);
+        assert!(killers(true, 0.0) > 6);
+        assert_eq!(killers(false, 0.02), 0);
+    }
+
+    #[test]
+    fn chemotaxis_climbs_towards_the_source() {
+        let distance = |chemotaxis: f64| {
+            let source = Params {
+                secretion: 1.0,
+                divides: 0.0,
+                ..Params::default()
+            };
+            let seeker = Params {
+                chemotaxis,
+                divides: 0.0,
+                ..Params::default()
+            };
+            let mut m =
+                TissueModel::new(vec![("source".into(), source), ("seeker".into(), seeker)]);
+            m.founders = vec![0, 1];
+            m.set_adhesion(0, 1, 1.6);
+            (0..4)
+                .map(|seed| {
+                    let mut sim = Morphogenesis::<2>::new([160, 160], seed, m.clone()).unwrap();
+                    // Pull the two apart before letting them go.
+                    let from = sim.bodies[2].centroid();
+                    let sites = sim.flood(sim.bodies[2].anchor, 2);
+                    let sign = if from[1] > sim.bodies[1].centroid()[1] {
+                        1
+                    } else {
+                        -1
+                    };
+                    sites.iter().for_each(|&q| sim.put(q, 0));
+                    for q in &sites {
+                        sim.put((*q as isize + sign * 30) as usize, 2);
+                    }
+                    sim.bodies[2].anchor = (sites[0] as isize + sign * 30) as usize;
+                    sim.run(RunLimits {
+                        max_mcs: 1500,
+                        max_cells: 2,
+                        tail_mcs: 1500,
+                        sample_every: 0,
+                    });
+                    let (a, b) = (sim.bodies[1].centroid(), sim.bodies[2].centroid());
+                    norm::<2>(&std::array::from_fn(|d| a[d] - b[d]))
+                })
+                .sum::<f64>()
+                / 4.0
+        };
+        let (pulled, idle) = (distance(20.0), distance(0.0));
+        assert!(pulled < 25.0 && idle > 35.0, "{pulled} vs {idle}");
+    }
+
+    #[test]
+    fn trouble_is_flagged() {
+        let mut m = TissueModel::default();
+        m.types[0].shed_mcs = 1.0;
+        let run = |grid: usize, mcs: u64| {
+            Morphogenesis::<2>::new([grid, grid], 1, TissueModel::default())
+                .unwrap()
+                .run(RunLimits {
+                    max_mcs: mcs,
+                    max_cells: 32,
+                    tail_mcs: 500,
+                    sample_every: 0,
+                })
+                .flags
+        };
+        assert_eq!(run(150, 500), vec![Flag::Incomplete { cells: 1 }]);
+        assert!(run(40, 12_000).contains(&Flag::TouchedEdge));
+    }
+
+    #[test]
+    fn unknown_parameters_are_reported() {
+        assert!(Params::default()
+            .set("nope", 1.0)
+            .unwrap_err()
+            .contains("unknown parameter"));
+    }
+}
