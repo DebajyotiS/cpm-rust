@@ -385,7 +385,8 @@ _FAST_3D = {**_BASE_3D, "cycle_mcs": 350, "j_cell_matrix": 0.95, "j_cell_matrix_
 
 #: Tuned by eye on 100-150 cells, not calibrated to data.
 PRESETS_3D: dict[str, dict[str, float]] = {
-    "cyst": _BASE_3D,
+    # Sticky enough that cells never leave: one round cyst on every seed tried.
+    "cyst": {**_BASE_3D, "j_cell_matrix": 1.15, "j_cell_matrix_mature": 1.15},
     "solid": {
         **_BASE_3D,
         "pump_pressure": 0.1,

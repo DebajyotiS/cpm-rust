@@ -189,3 +189,9 @@ def test_schedules_can_be_inferred():
     assert space.extract().tolist() == [0.2, 400.0]
     moved = space.model([0.5, 600.0])
     assert cpm.ThetaSpace(moved, free=space.names).extract().tolist() == [0.5, 600.0]
+
+
+def test_the_3d_cyst_preset_gives_one_whole_cyst():
+    for run in cpm.grow_many((110,) * 3, [(s, cpm.PRESETS_3D["cyst"]) for s in (1, 6)]):
+        assert run.status == "Ok"
+        assert (run.final.lumen_volumes > 250).sum() == 1
