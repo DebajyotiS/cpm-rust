@@ -265,6 +265,15 @@ impl FastChecker {
         }
     }
 
+    /// Whether the object stays in one locally face-connected piece when the
+    /// centre is removed. Weaker than [`Self::is_simple`]: it forbids
+    /// fragmentation but allows handles and tunnels, which a fluid lumen must
+    /// be able to form (a lumen can wrap around a core of cells).
+    pub fn stays_connected(&self, object_mask: u32) -> bool {
+        touching_component_count_mask(object_mask, self.origin_face_mask, self.n, &self.face_adj)
+            == 1
+    }
+
     pub fn is_simple(&self, object_mask: u32) -> bool {
         let complement_mask = (!object_mask) & self.full_mask;
         if component_count_mask(complement_mask, self.n, &self.full_adj) != 1 {

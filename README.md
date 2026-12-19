@@ -91,6 +91,59 @@ n_cells = cpm.cells_for_density(grid=(64, 64, 64), target_volume=1048, phi=0.8)
 
 Need `cpm` installed first? See [Installation & Setup](#installation--setup) below. For the full list of configuration options and what you need to set to get an organoid, see [Configuration Reference](#configuration-reference).
 
+## Growing an organoid from one cell
+
+`cpm.grow` runs a second engine, `cpm_core::morphogenesis`, for questions the fixed-cell engine cannot ask: division, polarity, pump-driven lumens, maturing tension, breakable junctions, cell death and nuclei.
+
+```python
+import cpm
+
+run = cpm.grow(grid=(190, 190, 190), seed=2, max_cells=100, **cpm.PRESETS_3D["cyst"])
+last = run.final
+print(last.n_cells, last.lumen_fraction(), run.touched_edge)
+last.labels  # label image cropped to the tissue; 0 is matrix
+```
+
+Any preset value can be overridden by keyword. `cpm.morphogenesis.default_parameters()` lists them all, and each is documented in `crates/cpm-core/src/morphogenesis/mod.rs`. `cpm.grow_many` runs `(seed, model)` jobs in parallel.
+
+**Several cell types.** A `cpm.Tissue` gives each type its own full parameter set, plus pair adhesion, fate probabilities at division, founders and recruits that arrive later. Migration is the Act model (`lambda_act`, `max_act`). For an organoid with several lumens, start from a few founders two diameters apart (`founders={"epithelium": 4}, founder_spacing=2.0`) and set `seals_lumens = 1`, so that living walls do not tear between lumens. `kill_rate` makes one type damage others by contact; `kill_faces` caps how fast one killer works and `kill_capacity` how many kills it has in it. `antigen_driven` types divide only while touching a target, and `death_rate` is ageing. `chemotaxis` pulls a type towards cells with `secretion`, or with `alarm` once they are damaged.
+
+```python
+epithelium = {**cpm.PRESETS_3D["cyst"], "secretion": 0.2, "alarm": 0.8}
+tissue = cpm.Tissue(
+    types={"epithelium": epithelium, "t_cell": cpm.T_CELL_3D},
+    shared={"attractant_range": 40, "attractant_half": 0.05},
+    adhesion={("epithelium", "t_cell"): 0.8},
+    recruits=[("t_cell", 16, 1500)],  # 1500 MCS after max_cells is reached
+)
+run = cpm.grow((150, 150, 150), seed=1, tissue=tissue, max_cells=80, tail_mcs=30_000)
+run.history.living  # cells not yet dying, one column per type
+run.history.deaths  # cumulative, one column per type
+```
+
+**Schedules.** Any rate, strength, contact energy or switch can change during a run. Times are in MCS, counted from the `"start"`, from reaching `"max_cells"` or from the first `"recruits"`:
+
+```python
+tissue = cpm.Tissue(
+    types={"epithelium": epithelium, "t_cell": cpm.T_CELL_3D},
+    recruits=[("t_cell", 16, 1500)],
+    schedule=[
+        cpm.Change("epithelium", "leak_rate", 4.0, at=5000, since="max_cells", ramp=500),
+        cpm.Change("t_cell", "kill_rate", 0.0, at=20_000, since="recruits"),
+        cpm.Change(("epithelium", "t_cell"), "adhesion", 1.5, at=20_000, since="recruits"),
+        cpm.Change("shared", "matrix_elasticity", 4e-6, at=0),
+    ],
+)
+```
+
+A change takes hold at the next update (`update_every` MCS) and leaves existing state alone. Until then the run is identical to the unscheduled one with the same seed, so the two can be compared as a pair. `run.applied_at` holds the MCS at which each change took hold, and `ChangeMissed` flags one that the run was too short for. The value, time and ramp of every change join `ThetaSpace` as `schedule[i].….value`, `.at` and `.ramp`. Sampler settings, nuclei, founders and the list of types are fixed for a run.
+
+**Inference.** `cpm.ThetaSpace(tissue, free=["pump_pressure[epithelium]", ...])` maps a flat vector to a model and back in a frozen, versioned order. `snapshot.summary()` returns statistics whose number and meaning do not depend on cell count. `cpm.summarise(labels, lumen_ids)` computes the same ones on a segmentation.
+
+**Checks.** `run.status` is `"Ok"` or the first of `run.flags`: `Extinct`, `TouchedEdge`, `Incomplete`, `CellLost`, `Fragmented`, `Scattered`, `Unsettled`. Some can be results rather than failures, such as `Scattered` after an attack. `run.model_hash` identifies the model and layout versions.
+
+The engine is separate from `cpm.CPM` because it breaks three of that engine's guarantees: cell number changes, interface counts are weighted, and contacts reach beyond one site. It shares the RNG, the connectivity tables and the thinned interface proposal, which is always on (`uniform_proposal=1` switches to whole-grid sampling as a check). Presets are tuned by eye, not calibrated.
+
 <details>
 <summary>Math & Mechanics</summary>
 

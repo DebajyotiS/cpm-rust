@@ -24,6 +24,7 @@ pub mod labelling;
 pub mod lattice;
 pub mod model;
 pub mod monte_carlo;
+pub mod morphogenesis;
 pub mod neighborhood;
 pub mod output;
 pub mod rng;

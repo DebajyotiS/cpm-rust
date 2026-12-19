@@ -19,6 +19,7 @@
 mod builder;
 mod convert;
 mod errors;
+mod morphogenesis;
 
 use cpm_core::config::{ConfigError, ResolvedConfig};
 use cpm_core::model::CPM;
@@ -90,6 +91,15 @@ fn _cpm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<convert::PyRunMetadata>()?;
     m.add_class::<convert::PyStatus>()?;
     m.add_class::<convert::PySample>()?;
+    m.add_function(wrap_pyfunction!(morphogenesis::run_morphogenesis, m)?)?;
+    m.add_function(wrap_pyfunction!(morphogenesis::morphogenesis_defaults, m)?)?;
+    m.add_function(wrap_pyfunction!(morphogenesis::morphogenesis_versions, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        morphogenesis::morphogenesis_summary_names,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(morphogenesis::morphogenesis_summarise, m)?)?;
+    m.add_class::<morphogenesis::PyTissueModel>()?;
     Ok(())
 }
 

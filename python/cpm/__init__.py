@@ -7,12 +7,38 @@ cell count that targets a given confluence.
 """
 
 from .model import CPM
+from .morphogenesis import (
+    PRESETS_2D,
+    PRESETS_3D,
+    T_CELL_3D,
+    Change,
+    Growth,
+    Snapshot,
+    ThetaSpace,
+    Tissue,
+    grow,
+    grow_many,
+    summarise,
+    summary_names,
+)
 from .parameters import cells_for_density
 from .warnings import CPMInitializationWarning, CPMLowResolutionWarning
 
 __all__ = [
     "CPM",
+    "Change",
     "cells_for_density",
+    "grow",
+    "grow_many",
+    "Growth",
+    "Snapshot",
+    "PRESETS_2D",
+    "PRESETS_3D",
+    "T_CELL_3D",
+    "ThetaSpace",
+    "Tissue",
+    "summarise",
+    "summary_names",
     "CPMInitializationWarning",
     "CPMLowResolutionWarning",
 ]
