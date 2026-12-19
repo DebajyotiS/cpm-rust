@@ -21,6 +21,18 @@ $$\theta \longrightarrow \text{stochastic CPM dynamics} \longrightarrow y$$
 
 Here, $\theta$ is a vector of biophysical parameters (adhesion energies, volume/interface stiffnesses, etc), and $y$ is a vector of summary statistics compared against experimental images. Correctness and auditability take priority over speed or biological complexity.
 
+## Two engines
+
+| | `cpm.CPM` | `cpm.grow` |
+|---|---|---|
+| Use it for | Sorting and layering of a fixed set of cells | Organoids that grow, open lumens, or meet other cells such as T cells |
+| Number of cells | Fixed | Changes through division, death and arrivals |
+| Starts from | Many placed cells | One cell, or a few founders |
+| Lumens | Regions of medium | Objects of their own, with a pump and a leak |
+| Parameters during a run | Constant | Can follow a schedule |
+| Validation | Exact-Boltzmann tests and a brute-force checker | Energy recomputed from scratch in tests; presets tuned by eye, not fitted to data |
+| Guide | [Quickstart](#quickstart) | [Growing an organoid](#growing-an-organoid) |
+
 ## Example
 
 These are the actual simulated lattice, pixel-for-pixel, not a schematic, produced by `notebooks/2d_organoid_demo.ipynb` and `notebooks/3d_organoid_demo.ipynb`.
@@ -91,61 +103,354 @@ n_cells = cpm.cells_for_density(grid=(64, 64, 64), target_volume=1048, phi=0.8)
 
 Need `cpm` installed first? See [Installation & Setup](#installation--setup) below. For the full list of configuration options and what you need to set to get an organoid, see [Configuration Reference](#configuration-reference).
 
-## Growing an organoid from one cell
+## Growing an organoid
 
-`cpm.grow` runs a second engine, `cpm_core::morphogenesis`, for questions the fixed-cell engine cannot ask: division, polarity, pump-driven lumens, maturing tension, breakable junctions, cell death and nuclei.
+![Cutaway 3D renders of three simulations: a hollow cyst, an organoid with several lumens, and T cells attacking an organoid](assets/images/morphogenesis_demo.png)
+
+Cutaway renders of simulated label images, from the code below: a [cyst](#presets), an organoid with [several lumens](#several-lumens), and [T cells](#several-cell-types-t-cells) attacking one. Epithelium is blue, lumen gold, T cells red; orange cells are damaged and grey ones are dying.
+
+### First run
+
+This grows a 2D cyst from one cell in a few seconds:
 
 ```python
 import cpm
 
-run = cpm.grow(grid=(190, 190, 190), seed=2, max_cells=100, **cpm.PRESETS_3D["cyst"])
-last = run.final
-print(last.n_cells, last.lumen_fraction(), run.touched_edge)
-last.labels  # label image cropped to the tissue; 0 is matrix
+run = cpm.grow((220, 220), seed=1, max_cells=16, sample_every=500, **cpm.PRESETS_2D["cyst"])
+
+print(run.status)                  # "Ok", or the first warning
+print(run.final.n_cells)           # 16
+print(run.final.lumen_fraction())  # share of the tissue that is lumen
 ```
 
-Any preset value can be overridden by keyword. `cpm.morphogenesis.default_parameters()` lists them all, and each is documented in `crates/cpm-core/src/morphogenesis/mod.rs`. `cpm.grow_many` runs `(seed, model)` jobs in parallel.
+To look at it:
 
-**Several cell types.** A `cpm.Tissue` gives each type its own full parameter set, plus pair adhesion, fate probabilities at division, founders and recruits that arrive later. Migration is the Act model (`lambda_act`, `max_act`). For an organoid with several lumens, start from a few founders two diameters apart (`founders={"epithelium": 4}, founder_spacing=2.0`) and set `seals_lumens = 1`, so that living walls do not tear between lumens. `kill_rate` makes one type damage others by contact; `kill_faces` caps how fast one killer works and `kill_capacity` how many kills it has in it. `antigen_driven` types divide only while touching a target, and `death_rate` is ageing. `chemotaxis` pulls a type towards cells with `secretion`, or with `alarm` once they are damaged.
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+
+last = run.final
+picture = np.full(last.labels.shape, np.nan)  # matrix stays blank
+for i, lumen in zip(last.ids, last.is_lumen):
+    picture[last.labels == i] = -5 if lumen else i % 10
+plt.imshow(picture, cmap="viridis")
+plt.axis("off")
+plt.savefig("cyst.png")
+```
+
+In 3D, a cyst of 80 cells in a `(150, 150, 150)` box takes about a minute on one core. Choose a box clearly wider than the finished tissue, and a large `sample_every`, because every snapshot keeps its own label image.
+
+### What happens in a run
+
+1. **Growth.** Cells grow and divide until there are `max_cells`, or until `max_mcs` runs out.
+2. **Tail.** Division stops and the run continues for `tail_mcs`. Recruits arrive in this phase.
+
+| Argument | Meaning | Default |
+|---|---|---|
+| `grid` | Box size in sites; its length picks 2D or 3D | required |
+| `seed` | Same seed and model, same result | required |
+| `max_cells` | Cell number at which growth stops | 32 |
+| `max_mcs` | Hard limit on the length of the run | 40,000 |
+| `tail_mcs` | MCS to continue after `max_cells` | 1,000 |
+| `sample_every` | Keep a snapshot every so many MCS; 0 keeps only the last | 0 |
+
+All times are in Monte Carlo steps (MCS). One MCS is one attempted copy per site on average. **MCS are not calibrated to real time.** To convert, match a measured rate, such as the cell cycle or the speed of a migrating cell.
+
+### Presets
+
+`cpm.PRESETS_2D` has `cyst`, `solid` and `columnar`. `cpm.PRESETS_3D` has `cyst`, `solid`, `stretched`, `tall`, `lopsided`, `folded` and `multilumen`. A preset is a plain dict of parameters, so you can change any of them:
+
+```python
+params = {**cpm.PRESETS_3D["cyst"], "pump_pressure": 0.4, "pump_pressure_mature": 0.4}
+run = cpm.grow((150, 150, 150), seed=1, max_cells=40, **params)
+```
+
+Presets give typical shapes, and some seeds come out differently. Check several seeds before you rely on one. Five parameters have a `_mature` twin, which replaces the first value after a cell has lined a lumen for a while. Set both if you want one constant value.
+
+`grow_many` runs several jobs in parallel, one per core:
+
+```python
+jobs = [(seed, cpm.PRESETS_2D["cyst"]) for seed in range(4)]
+runs = cpm.grow_many((220, 220), jobs, max_cells=16)
+print([round(r.final.lumen_fraction(), 2) for r in runs])
+```
+
+### Several cell types: T cells
+
+`cpm.Tissue` describes a tissue with more than one cell type. Each type has its own full set of parameters:
 
 ```python
 epithelium = {**cpm.PRESETS_3D["cyst"], "secretion": 0.2, "alarm": 0.8}
-tissue = cpm.Tissue(
+attack = cpm.Tissue(
     types={"epithelium": epithelium, "t_cell": cpm.T_CELL_3D},
     shared={"attractant_range": 40, "attractant_half": 0.05},
     adhesion={("epithelium", "t_cell"): 0.8},
-    recruits=[("t_cell", 16, 1500)],  # 1500 MCS after max_cells is reached
+    recruits=[("t_cell", 16, 1500)],  # 16 T cells, 1500 MCS after max_cells
 )
-run = cpm.grow((150, 150, 150), seed=1, tissue=tissue, max_cells=80, tail_mcs=30_000)
-run.history.living  # cells not yet dying, one column per type
-run.history.deaths  # cumulative, one column per type
+run = cpm.grow((150, 150, 150), seed=1, tissue=attack, max_cells=80, tail_mcs=20_000)
+
+print(run.history.living[-1])  # cells not yet dying: [epithelium, t_cell]
+print(run.history.deaths[-1])  # deaths so far, by type
 ```
 
-**Schedules.** Any rate, strength, contact energy or switch can change during a run. Times are in MCS, counted from the `"start"`, from reaching `"max_cells"` or from the first `"recruits"`:
+This one takes about ten minutes. Lower `tail_mcs` for a first look.
+
+| Field | Meaning |
+|---|---|
+| `types` | Name to parameters. The first type founds the tissue unless you set `founders`. |
+| `shared` | Parameters of the lumen, matrix and attractant, common to all types |
+| `adhesion` | Contact energy of a pair of types. **Lower sticks better.** Default: the mean of the two `j_cell_cell`. |
+| `fate` | `{("stem", "secretory"): 0.1}` makes each daughter of a stem cell secretory with probability 0.1 |
+| `founders`, `founder_spacing` | Cells at the start, and their distance in cell diameters |
+| `recruits` | `(type, number, MCS after max_cells)` for cells that arrive from outside |
+| `schedule` | Parameters that change during the run, see [Schedules](#schedules) |
+
+How the T cells work: they crawl (`lambda_act`), follow the signal that epithelium gives off (`chemotaxis`, `secretion`, and `alarm` once it is damaged), and damage what they touch (`kill_rate`). A cell dies when its damage reaches 1. `kill_faces` caps the speed of one killer and `kill_capacity` the number of kills in it. They divide only while touching a target (`antigen_driven`) and die at `death_rate`.
+
+### Several lumens
+
+Let a few founders start apart, so that each grows its own cyst before they meet, and keep the walls between lumens from tearing:
 
 ```python
-tissue = cpm.Tissue(
-    types={"epithelium": epithelium, "t_cell": cpm.T_CELL_3D},
-    recruits=[("t_cell", 16, 1500)],
-    schedule=[
-        cpm.Change("epithelium", "leak_rate", 4.0, at=5000, since="max_cells", ramp=500),
-        cpm.Change("t_cell", "kill_rate", 0.0, at=20_000, since="recruits"),
-        cpm.Change(("epithelium", "t_cell"), "adhesion", 1.5, at=20_000, since="recruits"),
-        cpm.Change("shared", "matrix_elasticity", 4e-6, at=0),
-    ],
+walls = {
+    **cpm.PRESETS_3D["cyst"],
+    "pump_pressure": 1.4,  # lower for smaller lumens
+    "pump_pressure_mature": 1.4,
+    "seals_lumens": 1,
+}
+several = cpm.Tissue(
+    types={"epithelium": walls}, founders={"epithelium": 4}, founder_spacing=2.0
 )
+run = cpm.grow((150, 150, 150), seed=36, tissue=several, max_cells=80)
+print(run.final.lumen_volumes)
 ```
 
-A change takes hold at the next update (`update_every` MCS) and leaves existing state alone. Until then the run is identical to the unscheduled one with the same seed, so the two can be compared as a pair. `run.applied_at` holds the MCS at which each change took hold, and `ChangeMissed` flags one that the run was too short for. The value, time and ramp of every change join `ThetaSpace` as `schedule[i].….value`, `.at` and `.ramp`. Sampler settings, nuclei, founders and the list of types are fixed for a run.
+`seals_lumens` is a rule that you impose, not something the model predicts. Without it, lumens that meet usually merge. With it, they can still merge where a wall cell dies, and a small lumen can still shrink away.
 
-**Inference.** `cpm.ThetaSpace(tissue, free=["pump_pressure[epithelium]", ...])` maps a flat vector to a model and back in a frozen, versioned order. `snapshot.summary()` returns statistics whose number and meaning do not depend on cell count. `cpm.summarise(labels, lumen_ids)` computes the same ones on a segmentation.
+### Schedules
 
-**Checks.** `run.status` is `"Ok"` or the first of `run.flags`: `Extinct`, `TouchedEdge`, `Incomplete`, `CellLost`, `Fragmented`, `Scattered`, `Unsettled`. Some can be results rather than failures, such as `Scattered` after an attack. `run.model_hash` identifies the model and layout versions.
+Any rate, strength, contact energy or switch can change during a run:
 
-The engine is separate from `cpm.CPM` because it breaks three of that engine's guarantees: cell number changes, interface counts are weighted, and contacts reach beyond one site. It shares the RNG, the connectivity tables and the thinned interface proposal, which is always on (`uniform_proposal=1` switches to whole-grid sampling as a check). Presets are tuned by eye, not calibrated.
+```python
+def cyst(*schedule):
+    return cpm.Tissue(types={"epithelium": cpm.PRESETS_2D["cyst"]}, schedule=schedule)
+
+pump_off = [
+    cpm.Change("epithelium", name, 0.0, at=1000, since="max_cells", ramp=500)
+    for name in ("pump_pressure", "pump_pressure_mature")
+]
+control, treated = cpm.grow_many(
+    (220, 220), [(1, cyst()), (1, cyst(*pump_off))], max_cells=16, tail_mcs=5000
+)
+print(control.final.lumen_fraction(), treated.final.lumen_fraction())
+print(treated.applied_at)  # the MCS at which each change took hold
+```
+
+* `Change(target, name, value, at, since="start", ramp=0)`. The target is a cell type, `"shared"`, or a pair of types, whose only `name` is `"adhesion"`.
+* `since` is `"start"`, `"max_cells"` or `"recruits"` (the first arrival).
+* A rate or strength of 0 turns a mechanism off. The switches `seals_lumens`, `divides`, `antigen_driven` and `polarity_cue` take 0 or 1 and no ramp.
+* Until the change, a run is identical to the unscheduled run with the same seed. The two form a controlled pair, as above.
+* A change leaves existing state alone: damaged cells stay damaged, and open lumens stay open.
+* `cycle_mcs`, `target_volume` and `size_noise` act on cells born after the change. A schedule cannot restart growth after `max_cells`.
+
+### Reading the results
+
+| Where | What |
+|---|---|
+| `run.final`, `run.snapshots` | Tissue at one time |
+| `.labels`, `.origin` | Label image cropped to the tissue, and its corner in the grid. 0 is matrix; cells and lumens each have an id. |
+| `.ids`, `.is_lumen`, `.type_index`, `.volume`, `.centroid`, `.polarity`, `.damage`, `.is_dying` | One entry per object, all in the order of `.ids` |
+| `.n_cells`, `.count("t_cell")`, `.lumen_volumes`, `.lumen_fraction()` | Shortcuts |
+| `.summary()` | 16 named statistics, plus 3 per type when there are several |
+| `run.history` | `mcs`, `cells`, `living`, `deaths`, `tissue_volume`, `lumen_volume`, every 50 MCS |
+| `run.status`, `run.flags` | Warnings, see [Troubleshooting](#troubleshooting) |
+| `run.model_hash` | Changes with the model, the grid or a layout version. It does not include the seed or the run limits. |
+
+### Comparing with data
+
+`cpm.summarise` computes the same statistics on any segmentation with isotropic voxels. Lengths are in cell diameters, so the resolution does not have to match:
+
+```python
+segmentation = run.final.labels  # stands in for your own label image
+lumen_ids = run.final.ids[run.final.is_lumen]
+observed = dict(zip(cpm.summary_names(), cpm.summarise(segmentation, lumen_ids)))
+print(observed["lumen_fraction"], observed["wall_thickness"])
+```
+
+Compare like with like. If the data are 2D slices, slice the simulation too: `snapshot.summary(snapshot.labels[k])`.
+
+`ThetaSpace` turns chosen parameters into a vector and back, in a fixed order:
+
+```python
+space = cpm.ThetaSpace(cyst(), free=["pump_pressure[epithelium]", "leak_rate[epithelium]"])
+rng = np.random.default_rng(0)
+theta = rng.uniform([0.1, 0.0], [1.0, 0.1], size=(4, 2))
+runs = cpm.grow_many((220, 220), [(i, space.model(t)) for i, t in enumerate(theta)], max_cells=16)
+x = np.array([list(r.final.summary().values()) for r in runs])
+print(theta.shape, x.shape)
+```
+
+`cpm.ThetaSpace(tissue).names` lists everything that can be inferred. The value, time and ramp of each `Change` appear there too, for example `schedule[0].leak_rate[epithelium].at`.
+
+Two warnings for inference. A final image often cannot say *when* something changed, or tell a weaker pump from a leakier wall; time courses help with both. Also check `x` for missing or infinite values before you train on it.
+
+### Troubleshooting
+
+`run.status` is `"Ok"` or the first of `run.flags`:
+
+| Flag | Meaning | What to do |
+|---|---|---|
+| `TouchedEdge` | Something met the border of the box | Use a larger `grid`. Harmless if only a wandering T cell did. |
+| `Incomplete` | `max_mcs` ran out before `max_cells` | Raise `max_mcs`, or lower `cycle_mcs` |
+| `Scattered` | Several separate clusters | Raise `j_cell_matrix`. Normal when T cells are around or after an attack. |
+| `Unsettled` | Still swelling or shrinking at the end | Raise `tail_mcs`. Normal during an attack. |
+| `ChangeMissed` | The run ended before a scheduled change took full effect | Raise `tail_mcs`, or change `at` |
+| `CellLost` | A cell was squeezed to almost nothing | Raise `lambda_volume`, or lower the forces on it |
+| `Fragmented` | A cell is in more than one piece | With `seals_lumens`, scraps of a few sites can stay behind in a wall. Otherwise lower the forces on the cell. |
+| `Extinct` | No living cell is left | A result, if you simulate killing |
 
 <details>
-<summary>Math & Mechanics</summary>
+<summary>All parameters of <code>cpm.grow</code></summary>
+
+Defaults are for a 2D cell. The 3D presets override many of them. Parameters marked `shared` go in `Tissue(shared=...)` when there are several types.
+
+**Cell size and shape**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `target_volume` | 220 | Volume of a newborn cell, in sites; it doubles before dividing |
+| `lambda_volume` | 0.05 | Stiffness of the volume |
+| `lambda_interface` | 0.006 | Stiffness of the surface |
+| `interface_excess` | 1.08 | Target surface relative to a disc or ball |
+| `interface_excess_mature` | 1.08 | Same, after maturation |
+| `size_noise` | 0 | Log-normal spread of cell size |
+
+**Contact energies (lower sticks better)**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `j_cell_cell` | 1.6 | Cell to cell of the same type |
+| `j_cell_cell_mature` | 1.6 | Same, after maturation |
+| `j_cell_matrix` | 1.2 | Basal face to matrix |
+| `j_cell_matrix_mature` | 1.2 | Same, after maturation |
+| `j_apical_matrix` | 4 | Apical face to matrix |
+| `j_apical_lumen` | 1.1 | Apical face to lumen |
+| `j_apical_lumen_mature` | 1.1 | Same, after maturation |
+| `j_basolateral_lumen` | 4 | Any other face to lumen |
+| `j_lumen_matrix` `shared` | 20 | Lumen to matrix |
+| `apical_cos` | 0.35 | Cosine of the apical cone's half-angle; -1 ignores polarity |
+
+**Lumen and matrix**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `lambda_lumen` `shared` | 0.02 | Stiffness of the lumen volume |
+| `pump_pressure` | 0.7 | Pressure at which the pump stalls |
+| `pump_pressure_mature` | 0.7 | Same, after maturation |
+| `pump_rate` | 0.04 | Inflow per unit of apical surface |
+| `leak_rate` | 0.02 | Outflow per lining cell and unit of pressure |
+| `breach_leak` `shared` | 0.5 | Fluid lost per MCS and face open to the matrix |
+| `nucleation_rate` | 0.002 | Rate at which two facing apical surfaces open a lumen |
+| `lumen_seed_volume` `shared` | 40 | Target volume of a new lumen |
+| `seals_lumens` | 0 | Switch: living cells never tear open between two lumens |
+| `matrix_elasticity` `shared` | 1e-05 | Resistance of the matrix to the tissue's volume |
+
+**Growth and division**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `divides` | 1 | Switch: the type grows and divides |
+| `cycle_mcs` | 5000 | Length of the cell cycle |
+| `cycle_noise` | 0.2 | Spread of the cycle length |
+| `growth_min_fill` | 0.9 | Growth pauses below this fraction of the target volume |
+| `division_noise` | 0.15 | Tilt of the division axis out of the sheet, in radians; 9 or more is random |
+| `shed_mcs` | 0 | MCS without matrix contact before a cell dies; 0 is never |
+| `death_rate` | 0 | Chance per MCS of dying of age |
+
+**Polarity and maturation**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `polarity_cue` | 1 | Switch: the axis follows matrix and lumen |
+| `polarity_rate` | 0.02 | Speed of turning towards the cues |
+| `polarity_decay` | 0.02 | Loss of polarity without matrix or lumen |
+| `polarity_noise` | 0.01 | Random turning |
+| `polarity_coupling` | 0 | Alignment with neighbours |
+| `midbody_polarity` | 0 | How strongly new daughters point at their shared junction |
+| `mature_delay` | 0 | MCS of lumen contact before maturation starts |
+| `mature_mcs` | 0 | Duration of maturation; 0 disables it |
+
+**Junctions**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `junction_strength` | 0 | Stiffness of the tethers between neighbours; 0 is off |
+| `junction_break` | 0.5 | Strain at which a tether breaks |
+
+**Migration and chemotaxis**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `lambda_act` | 0 | Strength of Act migration; 0 is off |
+| `max_act` | 20 | MCS for which a new site stays active |
+| `chemotaxis` | 0 | Pull up the attractant gradient; 0 is off |
+| `secretion` | 0 | Attractant given off by a healthy cell |
+| `alarm` | 0 | Extra attractant at full damage |
+| `attractant_range` `shared` | 40 | Distance over which it decays |
+| `attractant_half` `shared` | 0.01 | Concentration at half-maximal sensing |
+
+**Killing**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `kill_rate` | 0 | Damage dealt to other types per shared face and MCS |
+| `kill_faces` | 0 | Contact area at half the top speed; 0 has no limit |
+| `kill_capacity` | 0 | Kills in one killer and its daughters; 0 never tires |
+| `antigen_driven` | 0 | Switch: divides only while touching a target |
+| `vulnerability` | 1 | Share of damage that counts; 0 is immune |
+| `repair_rate` | 0 | Damage repaired per MCS |
+
+**Nuclei**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `nucleus_fraction` | 0 | Share of the cell volume; 0 is off |
+| `nucleus_lambda` | 0.1 | Stiffness of the nuclear volume |
+| `nucleus_tension` | 1 | Surface tension of the nucleus |
+| `nucleus_wall` | 3 | Cost of touching the cell membrane |
+| `nucleus_basal` | 0.12 | Pull towards the basal side |
+
+**Numerics**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `update_every` `shared` | 5 | MCS between updates of the biology |
+| `wide_stencil` `shared` | 1 | 1 for the isotropic contact neighborhood, 0 for a cheaper one |
+| `uniform_proposal` `shared` | 0 | 1 samples the whole grid, as a check |
+
+</details>
+
+<details>
+<summary>How the engine works</summary>
+
+The energy is
+
+$$H = \sum_{\text{contacts}} J\,A + \sum_{\text{cells}} \left[\lambda_V (V - V^*)^2 + \lambda_I (I - I^*)^2\right] + \sum_{\text{lumens}} \lambda_L (V - V^*)^2 + \kappa V_{\text{tissue}}^2$$
+
+plus the junction tethers if they are on. $J$ depends on the two cell types and on which face of each cell is touching: apical or basolateral. Contacts are summed over a direction-weighted neighborhood, so a flat interface costs nearly the same at every angle.
+
+Copies are accepted with probability $\min(1, e^{-\Delta H})$ at $T = 1$. Act migration and chemotaxis add to $\Delta H$ without belonging to $H$. A copy is refused whatever its energy if it would disconnect a cell, or tear a sealed wall.
+
+Every `update_every` MCS, the biology runs: scheduled changes, lumen fusion, polarity, damage, growth, division and death, attractant, pump and leak, new lumens, junctions. The pump does not push on cells directly. It moves the target volume of the lumen, and the energy does the rest.
+
+The engine is separate from `cpm.CPM` because it breaks three of that engine's guarantees: cell number changes, interface counts are weighted, and contacts reach beyond one site. It shares the RNG, the connectivity tables and the thinned interface proposal, which is always on (`uniform_proposal=1` switches to whole-grid sampling as a check).
+
+Simplifications to know about: the attractant is a steady-state formula that ignores obstacles, killers do not recognise antigens, and 2D runs read the attractant as a slice of a 3D field.
+
+</details>
+
+<details>
+<summary>Math & Mechanics of <code>cpm.CPM</code></summary>
 
 ## Math & Mechanics
 
@@ -224,15 +529,24 @@ crates/
 │       ├── monte_carlo.rs    Attempt and accept update loops
 │       ├── connectivity.rs   Simple-point topology checks for losing cells
 │       ├── theta.rs          Canonical parameter vector serialization
+│       ├── morphogenesis/    The growing-tissue engine behind cpm.grow
+│       │   ├── mod.rs          Parameters, energy, moves, biology, run loop
+│       │   ├── model.rs        TissueModel: cell types, founders, recruits
+│       │   ├── schedule.rs     Parameters that change during a run
+│       │   ├── theta.rs        Its own frozen parameter layout
+│       │   ├── summary.rs      Statistics of any label image
+│       │   └── status.rs       Run flags and history
 │       └── output.rs         RunResult and Sample output types
 └── cpm-py/                PyO3 extension bindings layer
     └── src/
         ├── lib.rs            Module entry point and AnyCPM dimension dispatch
         ├── builder.rs        Python-facing CPM builder class
+        ├── morphogenesis.rs  Bindings for cpm.grow
         └── convert.rs        Rust structs to NumPy array conversions
 
 python/cpm/                User-facing Python package
 ├── model.py                 CPM class wrapper around _cpm.CPM
+├── morphogenesis.py         cpm.grow, Tissue, Change, ThetaSpace, presets
 ├── parameters.py             Cell density helpers (cells_for_density)
 └── warnings.py               Custom initialization warnings
 
@@ -536,7 +850,7 @@ The `--features fused-energy` flag switches `cpm-core` to a single-pass computat
 an MSRV check pinned to the `rust-version` in `Cargo.toml`, `cargo test -p
 cpm-core`/`-p cpm-py` (release, non-ignored), a compile-only check of the Criterion
 benches, and the `pytest` suite built via `maturin develop --release`. All of that
-finishes in well under a minute.
+takes a few minutes.
 
 The brute-force checker and the exact-Boltzmann validation tests are excluded from
 that workflow. Measured end-to-end, `cargo test -p cpm-core --release --features
