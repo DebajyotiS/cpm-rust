@@ -75,9 +75,9 @@ impl PyTissueModel {
         for (m, d, p) in fate {
             model.fate[m][d] = p;
         }
-        for m in 0..n {
-            let leaving: f64 = (0..n).filter(|&d| d != m).map(|d| model.fate[m][d]).sum();
-            model.fate[m][m] = 1.0 - leaving;
+        for (m, row) in model.fate.iter_mut().enumerate() {
+            row[m] = 0.0;
+            row[m] = 1.0 - row.iter().sum::<f64>();
         }
         model.founders = founders;
         model.founder_spacing = founder_spacing;
