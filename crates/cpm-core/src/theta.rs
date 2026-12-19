@@ -62,6 +62,8 @@ pub fn extract<const D: usize>(config: &ResolvedConfig<D>) -> Vec<f64> {
     for t in &config.cell_types {
         theta.push(t.lambda_interface);
     }
+    // Indices spell out the upper triangle, the order `theta` is frozen in.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..=n {
         for j in i..=n {
             theta.push(config.adhesion[i][j]);
