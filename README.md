@@ -30,7 +30,8 @@ Here, $\theta$ is a vector of biophysical parameters (adhesion energies, volume/
 | Starts from | Many placed cells | One cell, or a few founders |
 | Lumens | Regions of medium | Objects of their own, with a pump and a leak |
 | Parameters during a run | Constant | Can follow a schedule |
-| Validation | Exact-Boltzmann tests and a brute-force checker | Energy recomputed from scratch in tests; presets tuned by eye, not fitted to data |
+| Signalling | None | Boolean (MaBoSS) or ODE (SBML) networks in each cell, diffusing fields, rules in Python |
+| Validation | Exact-Boltzmann tests and a brute-force checker | Energy recomputed from scratch in tests; sorting matches `cpm.CPM` and CompuCell3D on a shared stencil; presets tuned by eye, not fitted to data |
 | Guide | [Quickstart](#quickstart) | [Growing an organoid](#growing-an-organoid) |
 
 ## Example
@@ -253,6 +254,91 @@ print(treated.applied_at)  # the MCS at which each change took hold
 * A change leaves existing state alone: damaged cells stay damaged, and open lumens stay open.
 * `cycle_mcs`, `target_volume` and `size_noise` act on cells born after the change. A schedule cannot restart growth after `max_cells`.
 
+### Signalling networks
+
+A cell type can run a stochastic Boolean network in MaBoSS's format, or ordinary differential equations. The network reads what each cell observes and changes what the cell does. This one stops growth in crowded cells:
+
+```python
+contact_inhibition = cpm.BooleanNetwork(
+    """
+    Node Crowded { rate_up = 0; rate_down = 0; }
+    Node Quiescent {
+        logic = Crowded;
+        rate_up = @logic ? $on : 0;
+        rate_down = @logic ? 0 : $off;
+    }
+    """,
+    "$on = 1; $off = 0.2; Crowded.istate = 0; Quiescent.istate = 0;",
+    time_per_mcs=0.01,
+    inputs={"Crowded": cpm.Input("contact:epithelium", above=80)},
+    outputs=[("Quiescent", cpm.Output("growth", on=0.0))],
+)
+solid = {**cpm.PRESETS_2D["solid"], "cycle_mcs": 800}
+tissue = cpm.Tissue(types={"epithelium": solid}, networks={"epithelium": contact_inhibition})
+run = cpm.grow((220, 220), seed=1, tissue=tissue, max_cells=60, max_mcs=8000, tail_mcs=0)
+print(run.mcs, run.final.node("Quiescent").sum())  # 6546 34; without the network, 60 cells by MCS 4851
+```
+
+| | Meaning |
+|---|---|
+| `time_per_mcs` | Network time that passes per MCS |
+| `Input(source, above, scale)` | `source` is `"matrix"`, `"lumen"`, `"contact:<type>"` (faces touching them), `"damage"`, `"volume"` (over birth volume) or `"field:<name>"`. A node is held on while the source is above `above`. A parameter (`"$name"` in a Boolean network) is set to `scale` times the source. |
+| `Output(effect, on, off, above)` | `effect` is `"growth"`, `"pump"`, `"contact"`, `"migration"` or `"secretion:<field>"`: a multiplier that is `on` while the node is on and `off` otherwise. `"die"` and `"become:<type>"` act while it is on. For an ODE species, on means above `above`. |
+
+* A Boolean network has at most 64 nodes. Each node flips at `rate_up` or `rate_down`, simulated exactly with Gillespie's algorithm, as in MaBoSS. A node without `istate` starts at random. `BooleanNetwork.from_files("model.bnd", "model.cfg", ...)` reads MaBoSS files.
+* `cpm.OdeNetwork(species={"x": (0.0, "k - d * x")}, params={"k": 1, "d": 0.5}, ...)` integrates with RK4 in steps of at most `max_step`. `cpm.OdeNetwork.from_sbml("model.xml", ...)` reads SBML; it needs `pip install python-libsbml`. Events, delays, algebraic rules and `piecewise` are refused.
+* Daughters inherit their mother's network state. Give two types the same network object, and a cell that changes between them keeps its state.
+* Read the state with `run.final.node("Quiescent")` or `run.final.amount("x")`.
+
+### Diffusing fields
+
+A field is a substance that cells secrete, take up or follow. It settles around the tissue at every update. This one is a nutrient that the tissue consumes, and cells stop growing where it runs low:
+
+```python
+oxygen = cpm.Field("oxygen", diffusion=20.0, boundary=1.0, uptake={"epithelium": 0.01})
+starving = cpm.BooleanNetwork(
+    "Node Fed { rate_up = 0; rate_down = 0; }",
+    "Fed.istate = 0;",
+    inputs={"Fed": cpm.Input("field:oxygen", above=0.6)},
+    outputs=[("Fed", cpm.Output("growth", on=1.0, off=0.0))],
+)
+tissue = cpm.Tissue(types={"epithelium": solid}, fields=[oxygen], networks={"epithelium": starving})
+run = cpm.grow((220, 220), seed=1, tissue=tissue, max_cells=60, max_mcs=8000, tail_mcs=0)
+values, spacing = run.final.field("oxygen")
+cells = ~run.final.is_lumen
+print(run.mcs, values.min(), (run.final.growth_scale[cells] > 0).sum())  # 5811 0.39 16
+```
+
+| `Field` argument | Meaning | Default |
+|---|---|---|
+| `diffusion`, `decay` | The decay length is `sqrt(diffusion / decay)` sites | required, 0 |
+| `boundary` | Value outside the region solved around the tissue | 0 |
+| `secretion`, `uptake`, `chemotaxis` | Per cell type: amount per MCS, rate per MCS and site of cell volume, pull up the relative gradient | 0 |
+| `half` | Concentration at half-maximal sensing | 0.01 |
+| `coarse`, `margin` | Grid spacing in sites, and nodes solved beyond the tissue | 4, 4 |
+
+The field is the steady state of `D lap(c) - (decay + uptake) c + secretion = 0`, which assumes diffusion is fast next to cell movement. Cells secrete, take up and sense at their centroid, so at `coarse=4` the field resolves gradients across the tissue, not across one cell. Only the region around the tissue is solved, so a larger box costs nothing extra.
+
+### Rules in Python
+
+For a rule the engine does not have, step the run from Python. `cpm.start` takes the same arguments as `cpm.grow`. Between steps, read the state and change cells:
+
+```python
+import numpy as np
+
+run = cpm.start((220, 220), seed=1, max_cells=60, max_mcs=8000, tail_mcs=0, **solid)
+while not run.advance(100):
+    now = run.now()
+    cells = ~now.is_lumen
+    inner = np.linalg.norm(now.centroid - now.centroid[cells].mean(axis=0), axis=1) < 20
+    if cells.sum() >= 10:
+        run.set(now.ids[cells & inner], growth=0.0)
+grown = run.finish()
+print(grown.final.n_cells, grown.mcs)  # 60 5446
+```
+
+`run.set(ids, growth=, pump=, contact=, migration=, secretion={field: value})` sets multipliers, and 1 restores the type's value. `run.become(ids, type)` and `run.kill(ids)` act at once. Python never runs inside the Monte Carlo loop, so a change applies from the next MCS. Stepping without changes gives exactly the run of `cpm.grow` with the same seed.
+
 ### Reading the results
 
 | Where | What |
@@ -261,6 +347,8 @@ print(treated.applied_at)  # the MCS at which each change took hold
 | `.labels`, `.origin` | Label image cropped to the tissue, and its corner in the grid. 0 is matrix; cells and lumens each have an id. |
 | `.ids`, `.is_lumen`, `.type_index`, `.volume`, `.centroid`, `.polarity`, `.damage`, `.is_dying` | One entry per object, all in the order of `.ids` |
 | `.n_cells`, `.count("t_cell")`, `.lumen_volumes`, `.lumen_fraction()` | Shortcuts |
+| `.node(name)`, `.amount(name)`, `.field(name)` | Network state per object, and a field on its grid |
+| `.growth_scale`, `.pump_scale`, `.contact_scale`, `.migration_scale` | Multipliers in effect |
 | `.summary()` | 16 named statistics, plus 3 per type when there are several |
 | `run.history` | `mcs`, `cells`, `living`, `deaths`, `tissue_volume`, `lumen_volume`, every 50 MCS |
 | `run.status`, `run.flags` | Warnings, see [Troubleshooting](#troubleshooting) |
@@ -290,9 +378,13 @@ x = np.array([list(r.final.summary().values()) for r in runs])
 print(theta.shape, x.shape)
 ```
 
-`cpm.ThetaSpace(tissue).names` lists everything that can be inferred. The value, time and ramp of each `Change` appear there too, for example `schedule[0].leak_rate[epithelium].at`.
+`cpm.ThetaSpace(tissue).names` lists everything that can be inferred. The value, time and ramp of each `Change` appear there too, for example `schedule[0].leak_rate[epithelium].at`. So do field and network parameters, for example `field[oxygen].diffusion`, `network[network].$on` or `network[network].output[0].off`. A model without fields or networks has the same layout as before; the layout version is 3.
 
 Two warnings for inference. A final image often cannot say *when* something changed, or tell a weaker pump from a leakier wall; time courses help with both. Also check `x` for missing or infinite values before you train on it.
+
+### Checked against other engines
+
+With every mechanism off and `wide_stencil=2`, this engine prices copies exactly as `cpm.CPM` and CompuCell3D do, once `J` is multiplied by `Stencil::reference_scale` (1.914 in 3D). From the same label image, two-type sorting then goes the same way in all three. At 256 cells over 5 seeds, the heterotypic contact fraction after 1000 MCS was 0.403 here, 0.404 in `cpm.CPM` and 0.402 in CompuCell3D 4.9. `crates/cpm-core/tests/morphogenesis_vs_cpm.rs` repeats the comparison with `cpm.CPM` on every test run, and `benchmarks/cc3d` the one with CompuCell3D. The default wide stencil sorts noticeably faster than the unweighted one, so the two are not interchangeable.
 
 ### Troubleshooting
 
@@ -425,7 +517,7 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | Parameter | Default | Meaning |
 |---|---|---|
 | `update_every` `shared` | 5 | MCS between updates of the biology |
-| `wide_stencil` `shared` | 1 | 1 for the isotropic contact neighborhood, 0 for a cheaper one |
+| `wide_stencil` `shared` | 1 | 1 for the isotropic contact neighborhood, 0 for a cheaper one, 2 for the unweighted one of `cpm.CPM` and CompuCell3D |
 | `uniform_proposal` `shared` | 0 | 1 samples the whole grid, as a check |
 
 </details>
@@ -441,7 +533,7 @@ plus the junction tethers if they are on. $J$ depends on the two cell types and 
 
 Copies are accepted with probability $\min(1, e^{-\Delta H})$ at $T = 1$. Act migration and chemotaxis add to $\Delta H$ without belonging to $H$. A copy is refused whatever its energy if it would disconnect a cell, or tear a sealed wall.
 
-Every `update_every` MCS, the biology runs: scheduled changes, lumen fusion, polarity, damage, growth, division and death, attractant, pump and leak, new lumens, junctions. The pump does not push on cells directly. It moves the target volume of the lumen, and the energy does the rest.
+Every `update_every` MCS, the biology runs: scheduled changes, lumen fusion, polarity, damage, fields, networks, growth, division and death, attractant and chemotaxis, pump and leak, new lumens, junctions. The pump does not push on cells directly. It moves the target volume of the lumen, and the energy does the rest.
 
 The engine is separate from `cpm.CPM` because it breaks three of that engine's guarantees: cell number changes, interface counts are weighted, and contacts reach beyond one site. It shares the RNG, the connectivity tables and the thinned interface proposal, which is always on (`uniform_proposal=1` switches to whole-grid sampling as a check).
 
