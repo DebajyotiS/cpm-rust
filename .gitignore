@@ -29,3 +29,6 @@ CLAUDE.md
 docs/
 README-SETUP.md
 install.sh
+# benchmark run output
+benchmarks/cc3d/out/
+benchmarks/cc3d/init/

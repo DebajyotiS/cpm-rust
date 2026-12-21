@@ -1,0 +1,74 @@
+BENCHMARK 1: packed blob, volume + 18-nbr contact, T=1, 1 core
+ms per MCS: median over seeds of the per-run median (min-max over seeds)
+N, L, sites, occupancy | cc3d_fast | cc3d_conn | cpm_uniform | cpm_edge | morph_wide | morph_26
+64, 52, 1.41e+05, 0.228 | 8.3 (7.1-13.5, n=3) | 69.1 (69.0-79.0, n=3) | 3.5 (3.2-4.6, n=3) | 1.7 (1.3-2.1, n=3) | 5.6 (5.4-5.7, n=3) | 2.2 (2.0-3.0, n=3)
+256, 80, 5.12e+05, 0.250 | 51.2 (33.7-52.7, n=3) | 309.6 (305.4-315.8, n=3) | 17.5 (17.4-19.8, n=3) | 5.7 (5.6-5.8, n=3) | 22.9 (22.2-25.2, n=3) | 8.4 (8.3-8.8, n=3)
+256, 112, 1.40e+06, 0.091 | 116.1 (79.2-128.2, n=3) | 500.5 (450.5-542.0, n=3) | 31.2 (30.5-78.6, n=3) | 5.8 (5.8-5.9, n=3) | 23.6 (22.5-25.1, n=3) | 9.1 (8.6-9.7, n=3)
+256, 160, 4.10e+06, 0.031 | 500.7 (440.0-646.1, n=3) | 888.3 (842.2-1003.2, n=3) | 214.3 (126.6-219.9, n=3) | 5.7 (5.7-6.0, n=3) | 24.8 (22.1-26.5, n=3) | 8.7 (8.3-8.7, n=3)
+256, 224, 1.12e+07, 0.011 | 2008.6 (1944.3-2020.9, n=3) | 2283.8 (2249.6-2320.5, n=3) | 901.5 (841.9-1038.7, n=3) | 6.9 (5.7-7.6, n=3) | 23.2 (23.0-23.8, n=3) | 9.1 (8.7-9.9, n=3)
+1024, 128, 2.10e+06, 0.244 | 292.3 (273.5-327.0, n=3) | 1495.9 (1468.7-1526.9, n=3) | 99.9 (97.4-108.3, n=3) | 31.3 (29.9-36.7, n=3) | 140.4 (109.5-146.5, n=3) | 44.3 (43.8-45.9, n=3)
+4096, 202, 8.24e+06, 0.248 | 2062.0 (1715.9-2143.0, n=3) | 6953.8 (6953.8-6953.8, n=1) | 824.0 (656.9-1041.0, n=3) | 233.9 (165.6-280.3, n=3) | 728.1 (623.7-854.9, n=3) | 342.4 (295.5-418.4, n=3)
+
+Speed-up of each code over CC3D without connectivity (same config):
+N=64 L=52: cc3d_conn 0.12x, cpm_uniform 2.37x, cpm_edge 4.80x, morph_wide 1.49x, morph_26 3.81x
+N=256 L=80: cc3d_conn 0.17x, cpm_uniform 2.93x, cpm_edge 8.91x, morph_wide 2.24x, morph_26 6.12x
+N=256 L=112: cc3d_conn 0.23x, cpm_uniform 3.71x, cpm_edge 19.97x, morph_wide 4.91x, morph_26 12.82x
+N=256 L=160: cc3d_conn 0.56x, cpm_uniform 2.34x, cpm_edge 87.26x, morph_wide 20.17x, morph_26 57.81x
+N=256 L=224: cc3d_conn 0.88x, cpm_uniform 2.23x, cpm_edge 291.69x, morph_wide 86.71x, morph_26 221.25x
+N=1024 L=128: cc3d_conn 0.20x, cpm_uniform 2.93x, cpm_edge 9.35x, morph_wide 2.08x, morph_26 6.60x
+N=4096 L=202: cc3d_conn 0.30x, cpm_uniform 2.50x, cpm_edge 8.81x, morph_wide 2.83x, morph_26 6.02x
+
+Fixed costs per run (median over runs), seconds:
+  cc3d_fast warmup_s: median 3.6, at largest box (N=256, L=224) 19.6
+  cc3d_fast read_s: median 4.3, at largest box (N=256, L=224) 20.8
+  cc3d_conn warmup_s: median 9.3, at largest box (N=256, L=224) 22.9
+  cc3d_conn read_s: median 4.2, at largest box (N=256, L=224) 20.2
+  cpm_uniform load_s: median 2.0, at largest box (N=256, L=224) 8.4
+  cpm_uniform warmup_s: median 19.5, at largest box (N=256, L=224) 27.7
+  cpm_edge load_s: median 2.3, at largest box (N=256, L=224) 9.5
+  cpm_edge warmup_s: median 18.5, at largest box (N=256, L=224) 19.0
+  morph_wide load_s: median 0.1, at largest box (N=256, L=224) 0.1
+  morph_wide warmup_s: median 18.6, at largest box (N=256, L=224) 18.6
+  morph_26 load_s: median 0.1, at largest box (N=256, L=224) 0.1
+  morph_26 warmup_s: median 18.3, at largest box (N=256, L=224) 17.9
+
+BENCHMARK 2: two-type sorting, 256 cells, 96^3, 5 seeds, same start per seed
+start: heterotypic fraction 0.513, B share of outer surface 0.493
+variant, MCS | heterotypic contact fraction | B share of outer surface | energy | fragmented cells | ms/MCS
+cc3d_fast, 200 | 0.426 ± 0.011 | 0.604 ± 0.037 | 556267 ± 3801 | 0.2 | 69.7 (n=5)
+cc3d_conn, 200 | 0.425 ± 0.011 | 0.605 ± 0.039 | 556220 ± 3817 | 0.0 | 422.7 (n=5)
+cpm_uniform, 200 | 0.425 ± 0.011 | 0.604 ± 0.038 | 556013 ± 3969 | 0.0 | 30.1 (n=5)
+cpm_edge, 200 | 0.425 ± 0.012 | 0.607 ± 0.038 | 555943 ± 4032 | 0.0 | 5.5 (n=5)
+morph_wide, 200 | 0.324 ± 0.013 | 0.772 ± 0.046 | 548351 ± 6200 | 0.0 | 24.9 (n=5)
+cc3d_fast, 1000 | 0.402 ± 0.012 | 0.643 ± 0.042 | 545786 ± 4647 | 0.0 | 69.0 (n=5)
+cc3d_conn, 1000 | 0.402 ± 0.011 | 0.642 ± 0.043 | 545779 ± 4653 | 0.0 | 410.6 (n=5)
+cpm_uniform, 1000 | 0.404 ± 0.012 | 0.643 ± 0.047 | 545705 ± 5276 | 0.0 | 29.7 (n=5)
+cpm_edge, 1000 | 0.399 ± 0.009 | 0.645 ± 0.043 | 544717 ± 4774 | 0.0 | 5.7 (n=5)
+morph_wide, 1000 | 0.254 ± 0.016 | 0.883 ± 0.033 | 514945 ± 5023 | 0.0 | 24.6 (n=5)
+paired difference in heterotypic fraction at 1000 MCS, cpm_uniform - cc3d_fast: +0.0013 ± 0.0015 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, cpm_edge - cc3d_fast: -0.0036 ± 0.0020 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, morph_wide - cc3d_fast: -0.1485 ± 0.0067 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, cc3d_conn - cc3d_fast: -0.0006 ± 0.0011 (SE, n=5)
+
+BENCHMARK 3: growth with division to 256 cells, 96³
+variant: final cells at MCS | wall s to finish (excl. first 50 MCS) | ms/MCS over the last 500 MCS | lumens, lumen volume
+cc3d_fast seed 1: 256 cells at MCS 3450 | 190 | 68.1 | 0, 0
+cc3d_fast seed 2: 256 cells at MCS 3300 | 177 | 68.6 | 0, 0
+cc3d_fast seed 3: 256 cells at MCS 3250 | 172 | 88.4 | 0, 0
+cc3d_conn seed 1: 256 cells at MCS 3450 | 439 | 346.7 | 0, 0
+morph_wide seed 1: 263 cells at MCS 3500 | 18 | 21.5 | 0, 0
+morph_wide seed 2: 261 cells at MCS 3450 | 18 | 22.0 | 0, 0
+morph_wide seed 3: 274 cells at MCS 3550 | 18 | 22.1 | 0, 0
+morph_26 seed 1: 283 cells at MCS 3400 | 7 | 7.9 | 0, 0
+morph_26 seed 2: 264 cells at MCS 3400 | 6 | 7.5 | 0, 0
+morph_26 seed 3: 281 cells at MCS 3500 | 6 | 7.6 | 0, 0
+
+BENCHMARK 4: cyst with lumen to 80 cells, 100³
+variant: final cells at MCS | wall s to finish (excl. first 50 MCS) | ms/MCS over the last 500 MCS | lumens, lumen volume
+cc3d_fast seed 1: 80 cells at MCS 5500 | 382 | 113.4 | 1, 30121 | lumen fraction 0.378
+cc3d_fast seed 2: 80 cells at MCS 5250 | 323 | 109.4 | 1, 29825 | lumen fraction 0.373
+cc3d_fast seed 3: 80 cells at MCS 4700 | 321 | 107.6 | 1, 32820 | lumen fraction 0.389
+cc3d_conn seed 1: 80 cells at MCS 5450 | 614 | 297.8 | 1, 38510 | lumen fraction 0.439
+morph_wide seed 1: 82 cells at MCS 5700 | 17 | 12.5 | 1, 28323 | lumen fraction 0.361
+morph_wide seed 2: 82 cells at MCS 4900 | 17 | 12.5 | 1, 30535 | lumen fraction 0.370
+morph_wide seed 3: 87 cells at MCS 5550 | 19 | 13.3 | 1, 31501 | lumen fraction 0.368
