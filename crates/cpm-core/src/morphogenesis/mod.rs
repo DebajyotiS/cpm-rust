@@ -494,6 +494,34 @@ pub struct Outcome<const D: usize> {
     pub seconds: f64,
 }
 
+/// A run in progress; see [`Morphogenesis::start`].
+pub struct Session<const D: usize> {
+    limits: RunLimits,
+    model_hash: String,
+    progress: Progress,
+    marks: Landmarks,
+    every: u64,
+    stop: u64,
+    full: bool,
+    grown_at: u64,
+    waiting: Vec<Recruits>,
+    snapshots: Vec<Snapshot<D>>,
+    history: Vec<Moment>,
+    seconds: f64,
+}
+
+impl<const D: usize> Session<D> {
+    /// Whether the tissue has reached `max_cells`.
+    pub fn grown(&self) -> bool {
+        self.full
+    }
+
+    /// MCS at which the run will end, as far as is known now.
+    pub fn stop(&self) -> u64 {
+        self.stop
+    }
+}
+
 pub struct Morphogenesis<const D: usize> {
     pub model: TissueModel,
     pub bodies: Vec<Body<D>>,
@@ -2484,75 +2512,115 @@ impl<const D: usize> Morphogenesis<D> {
     }
 
     pub fn run(&mut self, limits: RunLimits) -> Outcome<D> {
+        let mut session = self.start(limits);
+        self.advance(&mut session, u64::MAX);
+        self.finish(session)
+    }
+
+    /// Begin a run to be stepped with [`Self::advance`] and closed with
+    /// [`Self::finish`]. Between calls the state can be read and changed,
+    /// for example with [`Self::set_scale`]; stepping without changes gives
+    /// exactly the trajectory of [`Self::run`].
+    pub fn start(&mut self, limits: RunLimits) -> Session<D> {
         self.max_cells = limits.max_cells;
-        let clock = std::time::Instant::now();
-        // Taken first: the schedule edits the model as the run goes.
-        let model_hash = self.model.hash(&self.dims);
-        let mut progress = Progress::new(&self.model);
         let mut marks = Landmarks::default();
-        let every = self.model.shared().update_every.max(1.0) as u64;
-        let mut stop = limits.max_mcs;
-        let mut full = self.n_cells >= self.max_cells;
-        let mut grown_at = self.mcs;
+        let full = self.n_cells >= self.max_cells;
         if full {
             marks.max_cells = Some(self.mcs);
         }
         let mut waiting = self.model.recruits.clone();
         waiting.sort_by_key(|r| std::cmp::Reverse(r.after_mcs));
-        let (mut snapshots, mut history) = (Vec::new(), Vec::new());
-        while self.mcs < stop {
+        Session {
+            limits,
+            // Taken first: the schedule edits the model as the run goes.
+            model_hash: self.model.hash(&self.dims),
+            progress: Progress::new(&self.model),
+            marks,
+            every: self.model.shared().update_every.max(1.0) as u64,
+            stop: limits.max_mcs,
+            full,
+            grown_at: self.mcs,
+            waiting,
+            snapshots: Vec::new(),
+            history: Vec::new(),
+            seconds: 0.0,
+        }
+    }
+
+    /// Run up to `mcs` more MCS. Returns whether the run has ended.
+    pub fn advance(&mut self, s: &mut Session<D>, mcs: u64) -> bool {
+        let clock = std::time::Instant::now();
+        let until = self.mcs.saturating_add(mcs);
+        while self.mcs < s.stop && self.mcs < until {
             if self.mcs % 50 == 0 {
-                history.push(self.moment());
+                s.history.push(self.moment());
             }
-            if self.mcs % every == 0 {
-                if progress.advance(&mut self.model, self.mcs, &marks) {
+            if self.mcs % s.every == 0 {
+                if s.progress.advance(&mut self.model, self.mcs, &s.marks) {
                     self.settle_switched_off();
                 }
                 self.update();
             }
-            if !full && self.n_cells >= self.max_cells {
-                full = true;
-                stop = stop.min(self.mcs + limits.tail_mcs);
-                grown_at = self.mcs;
-                marks.max_cells = Some(self.mcs);
+            if !s.full && self.n_cells >= self.max_cells {
+                s.full = true;
+                s.stop = s.stop.min(self.mcs + s.limits.tail_mcs);
+                s.grown_at = self.mcs;
+                s.marks.max_cells = Some(self.mcs);
             }
-            while full
-                && waiting
+            while s.full
+                && s.waiting
                     .last()
-                    .is_some_and(|r| self.mcs >= grown_at + r.after_mcs)
+                    .is_some_and(|r| self.mcs >= s.grown_at + r.after_mcs)
             {
-                let r = waiting.pop().expect("just seen");
+                let r = s.waiting.pop().expect("just seen");
                 self.recruit(r.type_index, r.count);
-                marks.recruits.get_or_insert(self.mcs);
+                s.marks.recruits.get_or_insert(self.mcs);
             }
             self.sweep();
-            if limits.sample_every > 0 && self.mcs % limits.sample_every == 0 {
-                snapshots.push(self.snapshot());
+            if s.limits.sample_every > 0 && self.mcs % s.limits.sample_every == 0 {
+                s.snapshots.push(self.snapshot());
             }
         }
+        s.seconds += clock.elapsed().as_secs_f64();
+        self.mcs >= s.stop
+    }
+
+    /// Close a run: final state, history, status flags.
+    pub fn finish(&mut self, mut s: Session<D>) -> Outcome<D> {
         self.fuse_lumens();
-        if snapshots.last().map(|s: &Snapshot<D>| s.mcs) != Some(self.mcs) {
-            snapshots.push(self.snapshot());
+        if s.snapshots.last().map(|x: &Snapshot<D>| x.mcs) != Some(self.mcs) {
+            s.snapshots.push(self.snapshot());
         }
-        history.push(self.moment());
-        let last = snapshots.last().expect("the final state was just pushed");
-        let mut flags = status::check(last, &history, self.touched_edge, full, limits.tail_mcs);
+        s.history.push(self.moment());
+        let last = s.snapshots.last().expect("the final state was just pushed");
+        let mut flags = status::check(
+            last,
+            &s.history,
+            self.touched_edge,
+            s.full,
+            s.limits.tail_mcs,
+        );
         flags.extend(
-            progress
+            s.progress
                 .unfinished()
                 .map(|index| Flag::ChangeMissed { index }),
         );
         Outcome {
             flags,
-            history,
-            model_hash,
-            applied_at: progress.started,
-            snapshots,
+            history: s.history,
+            model_hash: s.model_hash,
+            applied_at: s.progress.started,
+            snapshots: s.snapshots,
             mcs: self.mcs,
             attempts: self.attempts,
             touched_edge: self.touched_edge,
-            seconds: clock.elapsed().as_secs_f64(),
+            seconds: s.seconds,
         }
+    }
+
+    /// The current state, as a snapshot would record it.
+    pub fn now(&self) -> Snapshot<D> {
+        self.snapshot()
     }
 }
 
@@ -3427,6 +3495,51 @@ mod tests {
         };
         let (pulled, idle) = (distance(20.0), distance(0.0));
         assert!(pulled < 25.0 && idle > 35.0, "{pulled} vs {idle}");
+    }
+
+    #[test]
+    fn stepping_in_chunks_is_the_same_run() {
+        let model = || {
+            let mut m = TissueModel::single(Params {
+                cycle_mcs: 600.0,
+                ..Params::default()
+            });
+            m.schedule = vec![Change {
+                target: Target::Type(0),
+                name: "pump_pressure".into(),
+                value: 0.3,
+                at: 200.0,
+                since: Since::MaxCells,
+                ramp: 100.0,
+            }];
+            m
+        };
+        let limits = RunLimits {
+            max_mcs: 6000,
+            max_cells: 8,
+            tail_mcs: 700,
+            sample_every: 250,
+        };
+        let whole = Morphogenesis::<2>::new([120, 120], 9, model())
+            .unwrap()
+            .run(limits);
+        let mut sim = Morphogenesis::<2>::new([120, 120], 9, model()).unwrap();
+        let mut session = sim.start(limits);
+        let mut chunks = 0;
+        while !sim.advance(&mut session, 137) {
+            chunks += 1;
+            let _ = sim.now();
+        }
+        let stepped = sim.finish(session);
+        assert!(chunks > 10);
+        assert_eq!(whole.mcs, stepped.mcs);
+        assert_eq!(whole.attempts, stepped.attempts);
+        assert_eq!(whole.applied_at, stepped.applied_at);
+        assert_eq!(whole.history.len(), stepped.history.len());
+        assert_eq!(whole.snapshots.len(), stepped.snapshots.len());
+        for (a, b) in whole.snapshots.iter().zip(&stepped.snapshots) {
+            assert_eq!(a.labels, b.labels);
+        }
     }
 
     #[test]
