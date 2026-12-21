@@ -100,6 +100,7 @@ fn _cpm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(morphogenesis::morphogenesis_summarise, m)?)?;
     m.add_class::<morphogenesis::PyTissueModel>()?;
+    m.add_class::<morphogenesis::PyRun>()?;
     Ok(())
 }
 

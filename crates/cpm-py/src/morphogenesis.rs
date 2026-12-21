@@ -1,9 +1,11 @@
 //! Binding for `cpm_core::morphogenesis`. Plain dicts and NumPy arrays cross
 //! over; `python/cpm/morphogenesis.py` gives them names and types.
 
+use cpm_core::morphogenesis::field::Field;
+use cpm_core::morphogenesis::network::{self, BoolNet, Network, OdeNet};
 use cpm_core::morphogenesis::{
-    run_many, summary, theta, Change, Flag, Kind, Moment, Outcome, Params, Recruits, RunLimits,
-    Since, Snapshot, Target, TissueModel, SHARED,
+    run_many, summary, theta, Change, Flag, Kind, Moment, Morphogenesis, Outcome, Params, Recruits,
+    RunLimits, Session, Since, Snapshot, Target, TissueModel, SHARED,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -28,6 +30,10 @@ impl PyTissueModel {
     /// `types` is ordered `(name, overrides)`; `adhesion` and `fate` list
     /// only the pairs that differ from the defaults.
     #[new]
+    #[pyo3(signature = (
+        types, shared, adhesion, fate, founders, founder_spacing, recruits, schedule,
+        networks=Vec::new(), network_of=Vec::new(), fields=Vec::new(),
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         types: Vec<(String, HashMap<String, f64>)>,
@@ -38,6 +44,9 @@ impl PyTissueModel {
         founder_spacing: f64,
         recruits: Vec<(usize, usize, u64)>,
         schedule: Vec<ChangeArgs>,
+        networks: Vec<NetworkArgs>,
+        network_of: Vec<Option<usize>>,
+        fields: Vec<FieldArgs>,
     ) -> PyResult<Self> {
         let n = types.len();
         let mut parsed = Vec::with_capacity(n);
@@ -118,8 +127,55 @@ impl PyTissueModel {
                 })
             })
             .collect::<PyResult<_>>()?;
+        model.fields = fields.into_iter().map(FieldArgs::build).collect();
+        let field_names: Vec<String> = model.fields.iter().map(|f| f.name.clone()).collect();
+        model.networks = networks
+            .into_iter()
+            .map(|w| w.build(&model.names, &field_names))
+            .collect::<PyResult<_>>()?;
+        if !network_of.is_empty() {
+            if network_of.len() != n {
+                return Err(bad("network_of needs one entry per cell type".into()));
+            }
+            model.network_of = network_of;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in field_names
+            .iter()
+            .chain(model.networks.iter().map(|w| &w.name))
+        {
+            if !seen.insert(name.clone()) {
+                return Err(bad(format!("two fields or networks are called {name:?}")));
+            }
+        }
         model.validate().map_err(bad)?;
         Ok(Self(model))
+    }
+
+    #[getter]
+    fn field_names(&self) -> Vec<String> {
+        self.0.fields.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// Node (Boolean) or species (ODE) names of each network.
+    #[getter]
+    fn network_states(&self) -> Vec<(String, Vec<String>)> {
+        self.0
+            .networks
+            .iter()
+            .map(|w| {
+                let names = match &w.kind {
+                    network::Kind::Boolean(b) => b.nodes.clone(),
+                    network::Kind::Ode(o) => o.species.clone(),
+                };
+                (w.name.clone(), names)
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn network_of(&self) -> Vec<Option<usize>> {
+        self.0.network_of.clone()
     }
 
     #[getter]
@@ -239,6 +295,38 @@ fn snapshot<'py, const D: usize>(py: Python<'py>, s: &Snapshot<D>) -> PyResult<B
     out.set_item("target_faces", column(&|i| s.bodies[i].1.target_faces))?;
     out.set_item("centroid", table(&|i, d| s.bodies[i].1.centroid()[d])?)?;
     out.set_item("polarity", table(&|i, d| s.bodies[i].1.polarity[d])?)?;
+    let bits: Vec<u64> = s.bodies.iter().map(|b| b.1.bits).collect();
+    out.set_item("bits", PyArray1::from_vec_bound(py, bits))?;
+    let width = s
+        .bodies
+        .iter()
+        .map(|b| b.1.species.len())
+        .max()
+        .unwrap_or(0);
+    let species: Vec<f64> = s
+        .bodies
+        .iter()
+        .flat_map(|b| (0..width).map(move |k| b.1.species.get(k).copied().unwrap_or(f64::NAN)))
+        .collect();
+    out.set_item(
+        "species",
+        PyArray1::from_vec_bound(py, species).reshape([n, width])?,
+    )?;
+    out.set_item("growth_scale", column(&|i| s.bodies[i].1.scale.growth))?;
+    out.set_item("pump_scale", column(&|i| s.bodies[i].1.scale.pump))?;
+    out.set_item("contact_scale", column(&|i| s.bodies[i].1.scale.contact))?;
+    out.set_item(
+        "migration_scale",
+        column(&|i| s.bodies[i].1.scale.migration),
+    )?;
+    let fields = PyList::empty_bound(py);
+    for f in &s.fields {
+        fields.append((
+            PyArray1::from_slice_bound(py, &f.c).reshape(f.dims.to_vec())?,
+            f.coarse,
+        ))?;
+    }
+    out.set_item("fields", fields)?;
     Ok(out)
 }
 
@@ -321,5 +409,297 @@ pub fn run_morphogenesis(
         2 => go!(2),
         3 => go!(3),
         n => Err(bad(format!("grid must have length 2 or 3, got {n}"))),
+    }
+}
+
+/// One field, as `cpm.Field` passes it.
+#[derive(FromPyObject)]
+pub struct FieldArgs {
+    #[pyo3(item)]
+    name: String,
+    #[pyo3(item)]
+    diffusion: f64,
+    #[pyo3(item)]
+    decay: f64,
+    #[pyo3(item)]
+    boundary: f64,
+    #[pyo3(item)]
+    coarse: usize,
+    #[pyo3(item)]
+    margin: usize,
+    #[pyo3(item)]
+    tolerance: f64,
+    #[pyo3(item)]
+    max_sweeps: usize,
+    #[pyo3(item)]
+    secretion: Vec<f64>,
+    #[pyo3(item)]
+    uptake: Vec<f64>,
+    #[pyo3(item)]
+    chemotaxis: Vec<f64>,
+    #[pyo3(item)]
+    half: f64,
+}
+
+impl FieldArgs {
+    fn build(self) -> Field {
+        Field {
+            name: self.name,
+            diffusion: self.diffusion,
+            decay: self.decay,
+            boundary: self.boundary,
+            coarse: self.coarse,
+            margin: self.margin,
+            tolerance: self.tolerance,
+            max_sweeps: self.max_sweeps,
+            secretion: self.secretion,
+            uptake: self.uptake,
+            chemotaxis: self.chemotaxis,
+            half: self.half,
+        }
+    }
+}
+
+/// One network, as `cpm.BooleanNetwork` or `cpm.OdeNetwork` passes it.
+/// Inputs are `(node or parameter, observable, above, scale)`; outputs
+/// `(node or species, effect, on, off, above)`.
+#[derive(FromPyObject)]
+pub struct NetworkArgs {
+    #[pyo3(item)]
+    name: String,
+    #[pyo3(item)]
+    kind: String,
+    #[pyo3(item)]
+    bnd: String,
+    #[pyo3(item)]
+    cfg: String,
+    #[pyo3(item)]
+    species: Vec<(String, f64, String)>,
+    #[pyo3(item)]
+    params: Vec<(String, f64)>,
+    #[pyo3(item)]
+    max_step: f64,
+    #[pyo3(item)]
+    time_per_mcs: f64,
+    #[pyo3(item)]
+    inputs: Vec<(String, String, f64, f64)>,
+    #[pyo3(item)]
+    outputs: Vec<(String, String, f64, f64, f64)>,
+}
+
+fn lookup(names: &[String], name: &str, what: &str) -> PyResult<usize> {
+    names
+        .iter()
+        .position(|n| n == name)
+        .ok_or_else(|| bad(format!("unknown {what} {name:?}; there are {names:?}")))
+}
+
+impl NetworkArgs {
+    fn build(self, types: &[String], fields: &[String]) -> PyResult<Network> {
+        let kind = match self.kind.as_str() {
+            "boolean" => network::Kind::Boolean(BoolNet::parse(&self.bnd, &self.cfg).map_err(bad)?),
+            "ode" => network::Kind::Ode(
+                OdeNet::new(&self.species, &self.params, self.max_step).map_err(bad)?,
+            ),
+            k => return Err(bad(format!("unknown network kind {k:?}"))),
+        };
+        let (states, vars): (Vec<String>, Vec<String>) = match &kind {
+            network::Kind::Boolean(b) => (
+                b.nodes.clone(),
+                b.var_names.iter().map(|v| format!("${v}")).collect(),
+            ),
+            network::Kind::Ode(o) => (o.species.clone(), o.param_names.clone()),
+        };
+        let observable = |src: &str| -> PyResult<network::Observable> {
+            Ok(match src.split_once(':') {
+                None => match src {
+                    "matrix" => network::Observable::MatrixContact,
+                    "lumen" => network::Observable::LumenContact,
+                    "damage" => network::Observable::Damage,
+                    "volume" => network::Observable::RelativeVolume,
+                    _ => return Err(bad(format!("unknown input source {src:?}"))),
+                },
+                Some(("contact", t)) => {
+                    network::Observable::TypeContact(lookup(types, t, "cell type")?)
+                }
+                Some(("field", f)) => network::Observable::Field(lookup(fields, f, "field")?),
+                Some(_) => return Err(bad(format!("unknown input source {src:?}"))),
+            })
+        };
+        let mut inputs = Vec::new();
+        for (target, src, above, scale) in &self.inputs {
+            let sink = if let Some(i) = vars.iter().position(|v| v == target) {
+                network::Sink::Var {
+                    index: i,
+                    scale: *scale,
+                }
+            } else if matches!(kind, network::Kind::Boolean(_)) {
+                network::Sink::Node {
+                    index: lookup(&states, target, "node")?,
+                    threshold: *above,
+                }
+            } else {
+                return Err(bad(format!(
+                    "ODE inputs set parameters; {target:?} is not one of {vars:?}"
+                )));
+            };
+            inputs.push(network::Input {
+                observable: observable(src)?,
+                sink,
+            });
+        }
+        let mut outputs = Vec::new();
+        for (source, effect, on, off, above) in &self.outputs {
+            let target = match effect.split_once(':') {
+                None => match effect.as_str() {
+                    "growth" => network::Target::Growth,
+                    "pump" => network::Target::Pump,
+                    "contact" => network::Target::Contact,
+                    "migration" => network::Target::Migration,
+                    "die" => network::Target::Die,
+                    _ => return Err(bad(format!("unknown output effect {effect:?}"))),
+                },
+                Some(("secretion", f)) => network::Target::Secretion(lookup(fields, f, "field")?),
+                Some(("become", t)) => network::Target::Become(lookup(types, t, "cell type")?),
+                Some(_) => return Err(bad(format!("unknown output effect {effect:?}"))),
+            };
+            outputs.push(network::Output {
+                source: lookup(&states, source, "node or species")?,
+                threshold: *above,
+                target,
+                on: *on,
+                off: *off,
+            });
+        }
+        Ok(Network {
+            name: self.name,
+            kind,
+            time_per_mcs: self.time_per_mcs,
+            inputs,
+            outputs,
+        })
+    }
+}
+
+enum AnyRun {
+    D2(Box<Morphogenesis<2>>, Option<Session<2>>),
+    D3(Box<Morphogenesis<3>>, Option<Session<3>>),
+}
+
+/// A run stepped from Python. Nothing calls back into Python while it runs.
+#[pyclass(name = "Run")]
+pub struct PyRun(AnyRun);
+
+macro_rules! with_run {
+    ($self:ident, $sim:ident, $session:ident => $body:expr) => {
+        match &mut $self.0 {
+            AnyRun::D2($sim, $session) => $body,
+            AnyRun::D3($sim, $session) => $body,
+        }
+    };
+}
+
+fn finished<T>(s: &mut Option<T>) -> PyResult<&mut T> {
+    s.as_mut()
+        .ok_or_else(|| bad("this run has finished".into()))
+}
+
+#[pymethods]
+impl PyRun {
+    #[new]
+    fn new(
+        grid: Vec<usize>,
+        seed: u64,
+        model: PyRef<'_, PyTissueModel>,
+        max_mcs: u64,
+        max_cells: usize,
+        tail_mcs: u64,
+        sample_every: u64,
+    ) -> PyResult<Self> {
+        let limits = RunLimits {
+            max_mcs,
+            max_cells,
+            tail_mcs,
+            sample_every,
+        };
+        let m = model.0.clone();
+        Ok(Self(match grid[..] {
+            [a, b] => {
+                let mut sim = Box::new(Morphogenesis::<2>::new([a, b], seed, m).map_err(bad)?);
+                let s = sim.start(limits);
+                AnyRun::D2(sim, Some(s))
+            }
+            [a, b, c] => {
+                let mut sim = Box::new(Morphogenesis::<3>::new([a, b, c], seed, m).map_err(bad)?);
+                let s = sim.start(limits);
+                AnyRun::D3(sim, Some(s))
+            }
+            _ => {
+                return Err(bad(format!(
+                    "grid must have length 2 or 3, got {}",
+                    grid.len()
+                )))
+            }
+        }))
+    }
+
+    /// Run up to `mcs` more MCS with the GIL released; returns whether the run has ended.
+    fn advance(&mut self, py: Python<'_>, mcs: u64) -> PyResult<bool> {
+        with_run!(self, sim, session => {
+            let s = finished(session)?;
+            Ok(py.allow_threads(|| sim.advance(s, mcs)))
+        })
+    }
+
+    #[getter]
+    fn mcs(&mut self) -> u64 {
+        with_run!(self, sim, _session => sim.mcs)
+    }
+
+    #[getter]
+    fn done(&mut self) -> bool {
+        with_run!(self, sim, session => session.as_ref().is_none_or(|s| sim.mcs >= s.stop()))
+    }
+
+    fn now<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        with_run!(self, sim, _session => snapshot(py, &sim.now()))
+    }
+
+    fn set_scale(&mut self, ids: Vec<usize>, name: String, values: Vec<f64>) -> PyResult<()> {
+        if ids.len() != values.len() {
+            return Err(bad("one value per id".into()));
+        }
+        with_run!(self, sim, _session => {
+            for (id, v) in ids.iter().zip(&values) {
+                sim.set_scale(*id, &name, *v).map_err(bad)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn set_type(&mut self, ids: Vec<usize>, type_index: usize) -> PyResult<()> {
+        with_run!(self, sim, _session => {
+            for id in ids {
+                sim.set_type(id, type_index).map_err(bad)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn kill(&mut self, ids: Vec<usize>) -> PyResult<()> {
+        with_run!(self, sim, _session => {
+            for id in ids {
+                sim.kill(id).map_err(bad)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        with_run!(self, sim, session => {
+            let s = session.take().ok_or_else(|| bad("this run has finished".into()))?;
+            let o = py.allow_threads(|| sim.finish(s));
+            outcome(py, &o)
+        })
     }
 }

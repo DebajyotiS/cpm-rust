@@ -67,6 +67,192 @@ class Change:
 
 
 @dataclass(frozen=True)
+class Input:
+    """What a cell feeds into its network each update.
+
+    `source` is one of ``"matrix"`` or ``"lumen"`` (faces touching them),
+    ``"contact:<type>"`` (faces touching cells of that type), ``"damage"``,
+    ``"volume"`` (over birth volume) or ``"field:<name>"`` (concentration at the
+    centroid). A Boolean node is held on while the source is above `above`; a
+    parameter (``"$name"`` in a Boolean network) is set to `scale` times it.
+    """
+
+    source: str
+    above: float = 0.0
+    scale: float = 1.0
+
+
+@dataclass(frozen=True)
+class Output:
+    """What a network node or species does to its cell.
+
+    `effect` is one of ``"growth"``, ``"pump"``, ``"contact"``, ``"migration"``
+    or ``"secretion:<field>"``, each a multiplier that is `on` while the node
+    is on (an ODE species: above `above`) and `off` otherwise; or ``"die"`` or
+    ``"become:<type>"``, which act while it is on. Several outputs on one
+    multiplier multiply.
+    """
+
+    effect: str
+    on: float = 1.0
+    off: float = 1.0
+    above: float = 0.0
+
+
+def _io(inputs: Mapping[str, Input], outputs: Sequence[tuple[str, Output]]) -> dict:
+    return {
+        "inputs": [(t, i.source, float(i.above), float(i.scale)) for t, i in dict(inputs).items()],
+        "outputs": [(s, o.effect, float(o.on), float(o.off), float(o.above)) for s, o in outputs],
+    }
+
+
+@dataclass(frozen=True)
+class BooleanNetwork:
+    """A stochastic Boolean network in MaBoSS's format, run in every cell.
+
+    `bnd` and `cfg` are the text of a MaBoSS ``.bnd`` and ``.cfg``. Supported:
+    ``Node`` blocks with ``logic``, ``rate_up`` and ``rate_down`` (other
+    attributes are ignored); ``$name = value;`` and ``N.istate = ...;`` in the
+    cfg. A node without ``istate`` starts at random, as in MaBoSS. At most 64
+    nodes. `time_per_mcs` is the network time that passes per MCS.
+
+    `inputs` maps a node or a ``"$parameter"`` to an :class:`Input`;
+    `outputs` lists ``(node, Output)``.
+    """
+
+    bnd: str
+    cfg: str = ""
+    time_per_mcs: float = 0.01
+    inputs: Mapping[str, Input] = field(default_factory=dict)
+    outputs: Sequence[tuple[str, Output]] = ()
+    name: str = "network"
+
+    def _args(self) -> dict:
+        return {
+            "name": self.name,
+            "kind": "boolean",
+            "bnd": self.bnd,
+            "cfg": self.cfg,
+            "species": [],
+            "params": [],
+            "max_step": 1.0,
+            "time_per_mcs": float(self.time_per_mcs),
+            **_io(self.inputs, self.outputs),
+        }
+
+    @classmethod
+    def from_files(cls, bnd: str, cfg: str = "", **kwargs) -> BooleanNetwork:
+        """Read a ``.bnd`` and, if given, a ``.cfg`` file."""
+        with open(bnd) as f:
+            bnd_text = f.read()
+        cfg_text = ""
+        if cfg:
+            with open(cfg) as f:
+                cfg_text = f.read()
+        return cls(bnd_text, cfg_text, **kwargs)
+
+
+@dataclass(frozen=True)
+class OdeNetwork:
+    """Ordinary differential equations, integrated in every cell with RK4.
+
+    `species` maps a name to ``(initial value, d/dt expression)``; `params`
+    maps a name to its value. Expressions may use ``+ - * / ^``, comparisons,
+    ``cond ? a : b`` and ``exp ln log10 sqrt abs pow min max floor ceil``.
+    `inputs` maps a parameter to an :class:`Input`; `outputs` lists
+    ``(species, Output)``, with `Output.above` as the threshold.
+    """
+
+    species: Mapping[str, tuple[float, str]]
+    params: Mapping[str, float] = field(default_factory=dict)
+    time_per_mcs: float = 0.01
+    max_step: float = 0.01
+    inputs: Mapping[str, Input] = field(default_factory=dict)
+    outputs: Sequence[tuple[str, Output]] = ()
+    name: str = "network"
+
+    def _args(self) -> dict:
+        return {
+            "name": self.name,
+            "kind": "ode",
+            "bnd": "",
+            "cfg": "",
+            "species": [(n, float(v), str(e)) for n, (v, e) in self.species.items()],
+            "params": [(n, float(v)) for n, v in self.params.items()],
+            "max_step": float(self.max_step),
+            "time_per_mcs": float(self.time_per_mcs),
+            **_io(self.inputs, self.outputs),
+        }
+
+    @classmethod
+    def from_sbml(cls, source: str, **kwargs) -> OdeNetwork:
+        """Read an SBML model (a path or the XML text). Needs ``python-libsbml``.
+
+        Reactions, rate rules and assignment rules are turned into equations;
+        function definitions and initial assignments are expanded. Events,
+        delays, algebraic rules and ``piecewise`` raise an error.
+        """
+        from .sbml import ode_from_sbml
+
+        species, params = ode_from_sbml(source)
+        return cls(species=species, params=params, **kwargs)
+
+
+@dataclass(frozen=True)
+class Field:
+    """A diffusing substance, settled around the tissue at every update.
+
+    Solves ``D lap(c) - (decay + uptake) c + secretion = 0`` on a grid
+    `coarse` sites apart, `margin` nodes beyond the tissue; outside, `c` is
+    `boundary`. `secretion` (amount per MCS per cell), `uptake` (per MCS per
+    site of cell volume) and `chemotaxis` (pull up the relative gradient)
+    map cell types to values; types not named have 0. The decay length is
+    ``sqrt(diffusion / decay)`` sites.
+    """
+
+    name: str
+    diffusion: float
+    decay: float = 0.0
+    boundary: float = 0.0
+    secretion: Mapping[str, float] = field(default_factory=dict)
+    uptake: Mapping[str, float] = field(default_factory=dict)
+    chemotaxis: Mapping[str, float] = field(default_factory=dict)
+    half: float = 0.01
+    coarse: int = 4
+    margin: int = 4
+    tolerance: float = 1e-4
+    max_sweeps: int = 200
+
+    def _args(self, names: Sequence[str]) -> dict:
+        for what, m in (
+            ("secretion", self.secretion),
+            ("uptake", self.uptake),
+            ("chemotaxis", self.chemotaxis),
+        ):
+            unknown = set(m) - set(names)
+            if unknown:
+                raise ValueError(f"field {self.name}: {what} names unknown types {sorted(unknown)}")
+
+        def per_type(m: Mapping[str, float]) -> list[float]:
+            return [float(m.get(n, 0.0)) for n in names]
+
+        return {
+            "name": self.name,
+            "diffusion": float(self.diffusion),
+            "decay": float(self.decay),
+            "boundary": float(self.boundary),
+            "coarse": int(self.coarse),
+            "margin": int(self.margin),
+            "tolerance": float(self.tolerance),
+            "max_sweeps": int(self.max_sweeps),
+            "secretion": per_type(self.secretion),
+            "uptake": per_type(self.uptake),
+            "chemotaxis": per_type(self.chemotaxis),
+            "half": float(self.half),
+        }
+
+
+@dataclass(frozen=True)
 class Tissue:
     """Cell types and how they relate.
 
@@ -80,6 +266,11 @@ class Tissue:
     cyst and the cysts then stick together. `recruits` lists
     `(type, number, MCS after max_cells is reached)`. `schedule` lists every
     :class:`Change` to make during the run.
+
+    `networks` maps a cell type to the :class:`BooleanNetwork` or
+    :class:`OdeNetwork` its cells run; give several types the same object to
+    share one network, whose state then survives a change between them.
+    `fields` lists every :class:`Field`.
     """
 
     types: Mapping[str, Mapping[str, float]]
@@ -90,6 +281,8 @@ class Tissue:
     recruits: Sequence[tuple[str, int, int]] = ()
     founder_spacing: float = 1.0
     schedule: Sequence[Change] = ()
+    networks: Mapping[str, BooleanNetwork | OdeNetwork] = field(default_factory=dict)
+    fields: Sequence[Field] = ()
 
     def compile(self) -> _cpm.TissueModel:
         names = list(self.types)
@@ -114,6 +307,20 @@ class Tissue:
             for n, p in self.types.items()
         ]
         founders = self.founders if self.founders is not None else {names[0]: 1}
+        # One engine network per distinct object, in order of first use.
+        distinct: list = []
+        for net in self.networks.values():
+            if not any(net is d for d in distinct):
+                distinct.append(net)
+        network_of = [None] * len(names)
+        for t, net in self.networks.items():
+            network_of[at(t)] = next(k for k, d in enumerate(distinct) if d is net)
+        network_args = []
+        for k, net in enumerate(distinct):
+            a = net._args()
+            if a["name"] == "network" and len(distinct) > 1:
+                a["name"] = f"network{k}"
+            network_args.append(a)
         return _cpm.TissueModel(
             types,
             _numbers(shared),
@@ -126,6 +333,9 @@ class Tissue:
                 (on(c.target), c.name, float(c.value), float(c.at), c.since, float(c.ramp))
                 for c in self.schedule
             ],
+            networks=network_args,
+            network_of=network_of,
+            fields=[f._args(names) for f in self.fields],
         )
 
 
@@ -210,6 +420,16 @@ class Snapshot:
     centroid: np.ndarray
     polarity: np.ndarray
     type_names: list[str]
+    bits: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint64))
+    species: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
+    growth_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    pump_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    contact_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    migration_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    fields: list = field(default_factory=list)
+    field_names: list[str] = field(default_factory=list)
+    network_states: list = field(default_factory=list)
+    network_of: list = field(default_factory=list)
 
     @property
     def n_cells(self) -> int:
@@ -224,6 +444,47 @@ class Snapshot:
 
     def lumen_fraction(self) -> float:
         return float(self.lumen_volumes.sum() / self.volume.sum())
+
+    def field(self, name: str) -> tuple[np.ndarray, int]:
+        """A field's values on its grid, and the grid spacing in sites.
+
+        Node ``i`` along an axis sits at lattice position ``i * spacing``.
+        """
+        values, spacing = self.fields[self.field_names.index(name)]
+        return values, spacing
+
+    def _network_slot(self, name: str) -> tuple[int, int]:
+        if "." in name:
+            net, state = name.split(".", 1)
+            for k, (n, states) in enumerate(self.network_states):
+                if n == net and state in states:
+                    return k, states.index(state)
+        hits = [
+            (k, states.index(name))
+            for k, (_, states) in enumerate(self.network_states)
+            if name in states
+        ]
+        if len(hits) != 1:
+            raise ValueError(f"{name!r} names {len(hits)} network states; use 'network.state'")
+        return hits[0]
+
+    def _runs(self, k: int) -> np.ndarray:
+        return np.array(
+            [t >= 0 and self.network_of[t] == k for t in self.type_index.tolist()], dtype=bool
+        )
+
+    def node(self, name: str) -> np.ndarray:
+        """Whether a Boolean node is on, per object; False where it does not run."""
+        k, i = self._network_slot(name)
+        return self._runs(k) & ((self.bits >> np.uint64(i)) & np.uint64(1)).astype(bool)
+
+    def amount(self, name: str) -> np.ndarray:
+        """An ODE species per object; NaN where it does not run."""
+        k, i = self._network_slot(name)
+        out = np.full(len(self.ids), np.nan)
+        runs = self._runs(k)
+        out[runs] = self.species[runs, i]
+        return out
 
     def summary(self, labels: np.ndarray | None = None) -> dict[str, float]:
         """Named statistics of the whole tissue, or of a slice of `labels`."""
@@ -302,16 +563,113 @@ def grow_many(
     """
     compiled = [(seed, _compile(m)) for seed, m in jobs]
     raw = _cpm.run_morphogenesis(list(grid), compiled, max_mcs, max_cells, tail_mcs, sample_every)
-    runs = []
-    for (_, model), r in zip(compiled, raw):
-        names = model.type_names
-        r["snapshots"] = [Snapshot(**s, type_names=names) for s in r["snapshots"]]
-        history = r["history"]
-        # Signed, so that differences of times cannot wrap around.
-        history["mcs"] = history["mcs"].astype(np.int64)
-        r["history"] = History(**history)
-        runs.append(Growth(**r))
-    return runs
+    return [_growth(model, r) for (_, model), r in zip(compiled, raw)]
+
+
+def _snapshot(model: _cpm.TissueModel, s: dict) -> Snapshot:
+    return Snapshot(
+        **s,
+        type_names=model.type_names,
+        field_names=model.field_names,
+        network_states=model.network_states,
+        network_of=model.network_of,
+    )
+
+
+def _growth(model: _cpm.TissueModel, r: dict) -> Growth:
+    r["snapshots"] = [_snapshot(model, s) for s in r["snapshots"]]
+    history = r["history"]
+    # Signed, so that differences of times cannot wrap around.
+    history["mcs"] = history["mcs"].astype(np.int64)
+    r["history"] = History(**history)
+    return Growth(**r)
+
+
+class Run:
+    """A run stepped from Python, for rules the engine does not have.
+
+    Between calls to :meth:`advance` read the state with :meth:`now` and
+    change cells with :meth:`set`, :meth:`become` and :meth:`kill`. Python is
+    never called from inside the Monte Carlo loop, so a rule applies from the
+    next MCS on. Stepping without changes gives exactly the run of
+    :func:`grow` with the same seed.
+    """
+
+    def __init__(
+        self,
+        grid: Sequence[int],
+        seed: int,
+        tissue: Tissue | Mapping[str, float],
+        max_mcs: int = 40_000,
+        max_cells: int = 32,
+        tail_mcs: int = 1_000,
+        sample_every: int = 0,
+    ) -> None:
+        self._model = _compile(tissue)
+        self._raw = _cpm.Run(
+            list(grid), seed, self._model, max_mcs, max_cells, tail_mcs, sample_every
+        )
+
+    @property
+    def mcs(self) -> int:
+        return self._raw.mcs
+
+    @property
+    def done(self) -> bool:
+        """Whether the run has reached its end (max_mcs, or the tail after max_cells)."""
+        return self._raw.done
+
+    def advance(self, mcs: int) -> bool:
+        """Run up to `mcs` more MCS; returns :attr:`done`."""
+        return self._raw.advance(int(mcs))
+
+    def now(self) -> Snapshot:
+        return _snapshot(self._model, self._raw.now())
+
+    def set(
+        self,
+        ids: Iterable[int],
+        *,
+        growth: float | None = None,
+        pump: float | None = None,
+        contact: float | None = None,
+        migration: float | None = None,
+        secretion: Mapping[str, float] | None = None,
+    ) -> None:
+        """Set multipliers of the given cells (1 restores the type's value).
+
+        A network's outputs multiply onto these from its next update.
+        """
+        ids = [int(i) for i in ids]
+        named = {"growth": growth, "pump": pump, "contact": contact, "migration": migration}
+        for name, v in named.items():
+            if v is not None:
+                self._raw.set_scale(ids, name, [float(v)] * len(ids))
+        for f, v in dict(secretion or {}).items():
+            k = self._model.field_names.index(f)
+            self._raw.set_scale(ids, f"secretion:{k}", [float(v)] * len(ids))
+
+    def become(self, ids: Iterable[int], type_name: str) -> None:
+        self._raw.set_type([int(i) for i in ids], self._model.type_names.index(type_name))
+
+    def kill(self, ids: Iterable[int]) -> None:
+        """Start the death of the given cells."""
+        self._raw.kill([int(i) for i in ids])
+
+    def finish(self) -> Growth:
+        return _growth(self._model, self._raw.finish())
+
+
+def start(grid: Sequence[int], seed: int, tissue: Tissue | None = None, **kwargs) -> Run:
+    """Like :func:`grow`, but returns a :class:`Run` to step from Python."""
+    limits = {
+        k: kwargs.pop(k)
+        for k in ("max_mcs", "max_cells", "tail_mcs", "sample_every")
+        if k in kwargs
+    }
+    if tissue is not None and kwargs:
+        raise ValueError(f"put {sorted(kwargs)} in the Tissue, not next to it")
+    return Run(grid, seed, tissue if tissue is not None else kwargs, **limits)
 
 
 def grow(grid: Sequence[int], seed: int, tissue: Tissue | None = None, **kwargs) -> Growth:
