@@ -1,5 +1,7 @@
 //! What a tissue is made of: cell types, how they stick, what they become.
 
+use super::field::Field;
+use super::network::Network;
 use super::schedule::{self, Change, Target};
 use super::Params;
 
@@ -44,6 +46,13 @@ pub struct TissueModel {
     pub recruits: Vec<Recruits>,
     /// Parameters that change during the run.
     pub schedule: Vec<Change>,
+    /// Intracellular networks; a type runs at most one.
+    pub networks: Vec<Network>,
+    /// `network_of[t]`: the network cells of type `t` run, if any. Cells that
+    /// change type keep their network state if the new type runs the same one.
+    pub network_of: Vec<Option<usize>>,
+    /// Diffusing fields.
+    pub fields: Vec<Field>,
 }
 
 impl Default for TissueModel {
@@ -81,7 +90,20 @@ impl TissueModel {
             founder_spacing: 1.0,
             recruits: Vec::new(),
             schedule: Vec::new(),
+            networks: Vec::new(),
+            network_of: vec![None; n],
+            fields: Vec::new(),
         }
+    }
+
+    /// Run `network` in every cell of the given types.
+    pub fn attach(&mut self, network: Network, types: &[usize]) -> usize {
+        self.networks.push(network);
+        let k = self.networks.len() - 1;
+        for &t in types {
+            self.network_of[t] = Some(k);
+        }
+        k
     }
 
     /// Where the [`SHARED`] values are read from.
@@ -156,6 +178,23 @@ impl TissueModel {
         if self.recruits.iter().any(|r| r.type_index >= n) {
             return Err("recruits must name an existing cell type".into());
         }
+        if self.network_of.len() != n
+            || self
+                .network_of
+                .iter()
+                .flatten()
+                .any(|&k| k >= self.networks.len())
+        {
+            return Err(
+                "network_of needs one entry per cell type, naming an existing network".into(),
+            );
+        }
+        for f in &self.fields {
+            f.validate(n)?;
+        }
+        for w in &self.networks {
+            w.validate(n, self.fields.len())?;
+        }
         schedule::validate(self)
     }
 
@@ -206,6 +245,12 @@ impl TissueModel {
             h.update(n.as_bytes());
             h.update(&[0]);
         });
+        // Absent mechanisms add nothing, so older models keep their hash.
+        if !self.fields.is_empty() || !self.networks.is_empty() {
+            h.update(
+                format!("{:?}{:?}{:?}", self.fields, self.networks, self.network_of).as_bytes(),
+            );
+        }
         h.finalize().to_hex()[..16].to_string()
     }
 }
