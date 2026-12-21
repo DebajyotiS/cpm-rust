@@ -5,7 +5,7 @@
 //! length and meaning for any number of cells, lengths are in units of the
 //! mean cell diameter, and voxels must be isotropic.
 
-use super::{contact_stencil, norm, CONTACT_NORM};
+use super::{contact_stencil, norm, Stencil, CONTACT_NORM};
 use std::collections::HashMap;
 
 /// Bumped whenever a statistic is added, removed or redefined.
@@ -257,7 +257,7 @@ pub fn summarise<const D: usize>(
     let mut blobs: HashMap<u32, Blob<D>> = HashMap::new();
     let mut tissue = Blob::<D>::new();
     let mut touching: HashMap<(u32, u32), f64> = HashMap::new();
-    let stencil: Vec<(isize, f64)> = contact_stencil::<D>(true)
+    let stencil: Vec<(isize, f64)> = contact_stencil::<D>(Stencil::Wide)
         .iter()
         .map(|(o, w)| {
             (

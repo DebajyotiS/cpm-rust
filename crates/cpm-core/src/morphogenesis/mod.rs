@@ -214,7 +214,8 @@ params! {
     nucleus_basal = 0.12;
 
     update_every = 5.0;
-    /// 1 for the wide isotropic contact stencil, 0 for the cheaper unit shell.
+    /// 1 for the wide isotropic contact stencil, 0 for the cheaper unit shell,
+    /// 2 for the unweighted stencil of `cpm.CPM` and CompuCell3D (see [`Stencil`]).
     wide_stencil = 1.0;
     /// 1 draws targets from the whole box instead of the interface set. The
     /// two sample the same chain; this one exists to check the other.
@@ -268,6 +269,12 @@ impl Params {
         }
         if self.attractant_range <= 0.0 || self.attractant_half <= 0.0 {
             return Err("attractant_range and attractant_half must be positive".into());
+        }
+        if ![0.0, 1.0, 2.0].contains(&self.wide_stencil) {
+            return Err(format!(
+                "wide_stencil must be 0, 1 or 2, got {}",
+                self.wide_stencil
+            ));
         }
         if !(0.0..0.8).contains(&self.nucleus_fraction) {
             return Err("nucleus_fraction must be in [0, 0.8)".into());
@@ -466,15 +473,60 @@ fn checker_for<const D: usize>() -> &'static FastChecker {
     }
 }
 
+/// Which contact neighbourhood `wide_stencil` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stencil {
+    /// `wide_stencil = 0`: the unit shell (8 or 26 neighbours), weighted.
+    Unit,
+    /// `wide_stencil = 1`: Crofton-style weights out to radius 3 (2D) or 2 (3D).
+    Wide,
+    /// `wide_stencil = 2`: unweighted Moore (2D) or 18-neighbour (3D), the
+    /// stencil of `cpm.CPM`'s defaults and CompuCell3D's `NeighborOrder` 2 in
+    /// 3D. It exists to compare against those engines; see
+    /// [`Stencil::reference_scale`].
+    Reference,
+}
+
+impl Stencil {
+    pub fn from_param(v: f64) -> Self {
+        if v < 0.5 {
+            Self::Unit
+        } else if v < 1.5 {
+            Self::Wide
+        } else {
+            Self::Reference
+        }
+    }
+
+    /// Multiply a `J` of the unweighted stencil by this to get the engine's
+    /// `J` for the same energy per contact. Contact weights are normalised so
+    /// that a flat interface costs `CONTACT_NORM` per unit area averaged over
+    /// directions; the unweighted stencil gives `sum |o| c_D / 2` instead.
+    pub fn reference_scale<const D: usize>() -> f64 {
+        let c = if D == 2 {
+            2.0 / std::f64::consts::PI
+        } else {
+            0.5
+        };
+        let mean: f64 = contact_stencil::<D>(Self::Reference)
+            .iter()
+            .map(|(o, _)| c * (o.iter().map(|x| x * x).sum::<i32>() as f64).sqrt() / 2.0)
+            .sum();
+        mean / CONTACT_NORM
+    }
+}
+
 /// Offsets with Crofton-style weights: the cost of a flat interface is nearly
 /// the same in every direction. Residual spread (rms over directions) is 0.5%
 /// for the wide 3D stencil against 2.7% for the unweighted 18-neighbour one.
-fn contact_stencil<const D: usize>(wide: bool) -> Vec<([i32; D], f64)> {
-    let (reach, weights): (i32, &[f64]) = match (D, wide) {
-        (2, true) => (3, &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
-        (2, false) => (1, &[0.0, 1.0, 0.75]),
-        (_, true) => (2, &[0.0, 0.0326, 0.0630, 0.0491, 0.0652, 0.0843, 0.0808]),
-        (_, false) => (1, &[0.0, 0.5560, 0.3214, 0.2313]),
+fn contact_stencil<const D: usize>(kind: Stencil) -> Vec<([i32; D], f64)> {
+    let (reach, weights): (i32, &[f64]) = match (D, kind) {
+        (2, Stencil::Wide) => (3, &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
+        (2, Stencil::Unit) => (1, &[0.0, 1.0, 0.75]),
+        (2, Stencil::Reference) => (1, &[0.0, 1.0, 1.0]),
+        (_, Stencil::Wide) => (2, &[0.0, 0.0326, 0.0630, 0.0491, 0.0652, 0.0843, 0.0808]),
+        (_, Stencil::Unit) => (1, &[0.0, 0.5560, 0.3214, 0.2313]),
+        (_, Stencil::Reference) => (1, &[0.0, 1.0, 1.0]),
     };
     let side = (2 * reach + 1) as usize;
     let mut out = Vec::new();
@@ -525,7 +577,7 @@ impl<const D: usize> Morphogenesis<D> {
         }
         let flat =
             |o: &[i32; D]| -> isize { (0..D).map(|d| o[d] as isize * strides[d] as isize).sum() };
-        let stencil = contact_stencil::<D>(model.shared().wide_stencil > 0.5)
+        let stencil = contact_stencil::<D>(Stencil::from_param(model.shared().wide_stencil))
             .iter()
             .map(|(o, w)| (std::array::from_fn(|d| o[d] as f64), flat(o), *w))
             .collect();
@@ -564,6 +616,67 @@ impl<const D: usize> Morphogenesis<D> {
         };
         sim.place_founders()?;
         Ok(sim)
+    }
+
+    /// Benchmark-only: replace the founders with a given label image.
+    ///
+    /// `labels` is C-order over `grid` (last axis fastest), 0 is matrix and
+    /// cells are numbered 1..=n contiguously. `type_of[id - 1]` is the cell's
+    /// type. Every site goes through `put`, so volumes, interface counts and
+    /// the interface list stay consistent.
+    pub fn load_labels(&mut self, labels: &[u32], type_of: &[usize]) -> Result<(), String> {
+        let n_sites: usize = self.dims.iter().product();
+        if labels.len() != n_sites {
+            return Err(format!("{} labels for {n_sites} sites", labels.len()));
+        }
+        let n = type_of.len();
+        if labels.iter().any(|&l| l as usize > n)
+            || type_of.iter().any(|&t| t >= self.model.types.len())
+        {
+            return Err("label or type out of range".into());
+        }
+        let (dims, strides) = (self.dims, self.strides);
+        let flat_of = move |k: usize| -> usize {
+            let mut rest = k;
+            let mut q = 0;
+            for d in (0..D).rev() {
+                q += (PAD + rest % dims[d]) * strides[d];
+                rest /= dims[d];
+            }
+            q
+        };
+        // Remove the founders.
+        for k in 0..n_sites {
+            let q = flat_of(k);
+            if self.sites[q] != 0 {
+                self.put(q, 0);
+            }
+        }
+        self.bodies.truncate(1);
+        self.n_cells = 0;
+        self.tissue_volume = 0.0;
+        self.touched_edge = false;
+        for &t in type_of {
+            let v0 = self.model.types[t].target_volume;
+            let mut body = Body::new(Kind::Cell);
+            body.type_index = t;
+            body.birth_volume = v0;
+            body.volume_target = v0;
+            self.bodies.push(body);
+            self.n_cells += 1;
+            let id = self.bodies.len() - 1;
+            self.draw_growth(id);
+            self.refresh_targets(id);
+        }
+        for (k, &l) in labels.iter().enumerate() {
+            if l != 0 {
+                let q = flat_of(k);
+                self.put(q, l as usize);
+                self.bodies[l as usize].anchor = q;
+            }
+        }
+        self.touched_edge = false;
+        Ok(())
     }
 
     pub fn n_cells(&self) -> usize {
@@ -2219,7 +2332,7 @@ mod tests {
 
     #[test]
     fn flat_interfaces_cost_the_same_in_every_direction() {
-        for (wide, limit) in [(true, 0.04), (false, 0.10)] {
+        for (wide, limit) in [(Stencil::Wide, 0.04), (Stencil::Unit, 0.10)] {
             let s = contact_stencil::<3>(wide);
             let cost = |n: [f64; 3]| {
                 let m = norm(&n);
@@ -2240,6 +2353,21 @@ mod tests {
                 .fold((f64::MAX, 0f64), |(l, h), &v| (l.min(v), h.max(v)));
             assert!((hi - lo) / CONTACT_NORM < limit, "{c:?}");
         }
+    }
+
+    /// With `J` scaled by `reference_scale`, every pair of the reference
+    /// stencil costs exactly `J`, as in `cpm.CPM` and CompuCell3D.
+    #[test]
+    fn reference_stencil_prices_each_pair_at_j() {
+        let s3 = contact_stencil::<3>(Stencil::Reference);
+        assert_eq!(s3.len(), 18);
+        let k3 = Stencil::reference_scale::<3>();
+        assert!((k3 - (6.0 + 12.0 * 2f64.sqrt()) / 4.0 / CONTACT_NORM).abs() < 1e-12);
+        assert!(s3.iter().all(|(_, w)| (w * k3 - 1.0).abs() < 1e-12));
+        let s2 = contact_stencil::<2>(Stencil::Reference);
+        assert_eq!(s2.len(), 8);
+        let k2 = Stencil::reference_scale::<2>();
+        assert!(s2.iter().all(|(_, w)| (w * k2 - 1.0).abs() < 1e-12));
     }
 
     fn two_types() -> TissueModel {
