@@ -35,7 +35,9 @@
 // Axis loops index several `[f64; D]` at once; iterators would obscure them.
 #![allow(clippy::needless_range_loop)]
 
+pub mod field;
 mod model;
+pub mod network;
 pub mod schedule;
 pub mod status;
 pub mod summary;
@@ -290,6 +292,46 @@ pub enum Kind {
     Lumen,
 }
 
+/// Per-cell multipliers on a cell type's values. 1 leaves a value as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scales {
+    /// Growth rate; 0 stops growth, and with it division.
+    pub growth: f64,
+    /// Pump rate into lumens the cell lines.
+    pub pump: f64,
+    /// Every contact energy of the cell. Between two cells, the mean of theirs.
+    pub contact: f64,
+    /// Act migration and chemotaxis.
+    pub migration: f64,
+    /// Secretion into each field, by field index; missing entries are 1.
+    pub secretion: Vec<f64>,
+}
+
+impl Default for Scales {
+    fn default() -> Self {
+        Self {
+            growth: 1.0,
+            pump: 1.0,
+            contact: 1.0,
+            migration: 1.0,
+            secretion: Vec::new(),
+        }
+    }
+}
+
+impl Scales {
+    pub fn secretion(&self, field: usize) -> f64 {
+        self.secretion.get(field).copied().unwrap_or(1.0)
+    }
+
+    fn times_secretion(&mut self, field: usize, k: f64) {
+        if self.secretion.len() <= field {
+            self.secretion.resize(field + 1, 1.0);
+        }
+        self.secretion[field] *= k;
+    }
+}
+
 /// One labelled object. Cells and lumens share an id space; id 0 is matrix.
 #[derive(Clone, Debug)]
 pub struct Body<const D: usize> {
@@ -330,6 +372,16 @@ pub struct Body<const D: usize> {
     inflow: f64,
     leak: f64,
     links: Vec<(u32, f64)>,
+    /// Multipliers set from outside the engine; network outputs multiply onto these.
+    pub base: Scales,
+    /// Multipliers in effect.
+    pub scale: Scales,
+    /// Boolean network state, one bit per node.
+    pub bits: u64,
+    /// ODE network species.
+    pub species: Vec<f64>,
+    /// Faces against cells of each type, counted when a network reads them.
+    contacts: Vec<f64>,
 }
 
 impl<const D: usize> Body<D> {
@@ -364,6 +416,11 @@ impl<const D: usize> Body<D> {
             inflow: 0.0,
             leak: 0.0,
             links: Vec::new(),
+            base: Scales::default(),
+            scale: Scales::default(),
+            bits: 0,
+            species: Vec::new(),
+            contacts: Vec::new(),
         }
     }
     pub fn centroid(&self) -> [f64; D] {
@@ -415,6 +472,9 @@ pub struct Snapshot<const D: usize> {
     pub nuclei: Vec<u8>,
     /// `(id, body)` for everything alive.
     pub bodies: Vec<(u32, Body<D>)>,
+    /// Each field on its coarse grid: node `i` along an axis sits at lattice
+    /// position `i * coarse`.
+    pub fields: Vec<field::Values<D>>,
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +519,12 @@ pub struct Morphogenesis<const D: usize> {
     n_cells: usize,
     max_cells: usize,
     tissue_volume: f64,
+    /// One coarse grid per field.
+    grids: Vec<field::Grid<D>>,
+    /// Whether any cell's contact multiplier differs from 1.
+    contact_scaled: bool,
+    /// Whether a network reads contacts with cell types.
+    reads_contacts: bool,
 }
 
 fn norm<const D: usize>(v: &[f64; D]) -> f64 {
@@ -613,7 +679,21 @@ impl<const D: usize> Morphogenesis<D> {
             n_cells: 0,
             max_cells: usize::MAX,
             tissue_volume: 0.0,
+            grids: Vec::new(),
+            contact_scaled: false,
+            reads_contacts: false,
         };
+        sim.grids = sim
+            .model
+            .fields
+            .iter()
+            .map(|f| field::Grid::new(grid, f))
+            .collect();
+        sim.reads_contacts = sim.model.networks.iter().any(|w| {
+            w.inputs
+                .iter()
+                .any(|i| matches!(i.observable, network::Observable::TypeContact(_)))
+        });
         sim.place_founders()?;
         Ok(sim)
     }
@@ -667,6 +747,7 @@ impl<const D: usize> Morphogenesis<D> {
             let id = self.bodies.len() - 1;
             self.draw_growth(id);
             self.refresh_targets(id);
+            self.start_network(id);
         }
         for (k, &l) in labels.iter().enumerate() {
             if l != 0 {
@@ -775,6 +856,7 @@ impl<const D: usize> Morphogenesis<D> {
             self.n_cells += 1;
             self.draw_growth(id);
             self.refresh_targets(id);
+            self.start_network(id);
             let start: usize = (0..D).map(|d| centre[d] as usize * self.strides[d]).sum();
             let mut stack = vec![start];
             while let Some(q) = stack.pop() {
@@ -812,6 +894,21 @@ impl<const D: usize> Morphogenesis<D> {
     }
 
     fn contact(&self, a: usize, xa: &[f64; D], b: usize, xb: &[f64; D]) -> f64 {
+        let raw = self.contact_unscaled(a, xa, b, xb);
+        if !self.contact_scaled {
+            return raw;
+        }
+        let (pa, pb) = (&self.bodies[a], &self.bodies[b]);
+        let k = match (pa.kind == Kind::Cell, pb.kind == Kind::Cell) {
+            (true, true) => 0.5 * (pa.scale.contact + pb.scale.contact),
+            (true, false) => pa.scale.contact,
+            (false, true) => pb.scale.contact,
+            (false, false) => 1.0,
+        };
+        raw * k
+    }
+
+    fn contact_unscaled(&self, a: usize, xa: &[f64; D], b: usize, xb: &[f64; D]) -> f64 {
         let mix = |early: f64, late: f64, m: f64| early + (late - early) * m;
         let against_lumen = |cell: usize, x: &[f64; D]| {
             let p = self.p(cell);
@@ -1136,14 +1233,19 @@ impl<const D: usize> Morphogenesis<D> {
         let x = self.coord(q);
         let (mut e, da, db) = self.delta(q, &x, a, b);
         if self.bodies[b].kind == Kind::Cell && self.p(b).lambda_act > 0.0 {
-            let (strength, max) = (self.p(b).lambda_act, self.p(b).max_act);
+            let (strength, max) = (
+                self.p(b).lambda_act * self.bodies[b].scale.migration,
+                self.p(b).max_act,
+            );
             e -= strength / max * (self.activity(source, max) - self.activity(q, max));
         }
         for (cell, sign) in [(b, -1.0), (a, 1.0)] {
             let body = &self.bodies[cell];
             if body.pull != [0.0; D] {
                 let c = body.centroid();
-                e += sign * (0..D).map(|d| body.pull[d] * (x[d] - c[d])).sum::<f64>();
+                e += sign
+                    * (body.scale.migration
+                        * (0..D).map(|d| body.pull[d] * (x[d] - c[d])).sum::<f64>());
             }
         }
         if e > 0.0 && self.rng.gen::<f64>() >= (-e).exp() {
@@ -1241,7 +1343,12 @@ impl<const D: usize> Morphogenesis<D> {
         let mut attacks: HashMap<(usize, usize), f64> = HashMap::new();
         let mut cue = vec![[0.0; D]; self.bodies.len()];
         let mut lumen_cue = vec![[0.0; D]; self.bodies.len()];
+        let (count, n_types) = (self.reads_contacts, self.model.types.len());
         for b in &mut self.bodies {
+            if count {
+                b.contacts.clear();
+                b.contacts.resize(n_types, 0.0);
+            }
             (b.touches_matrix, b.touches_lumen) = (0.0, 0.0);
             (b.conductance, b.inflow, b.leak, b.breach) = (0.0, 0.0, 0.0, 0.0);
         }
@@ -1271,6 +1378,10 @@ impl<const D: usize> Morphogenesis<D> {
                 if n == a {
                     continue;
                 }
+                if count && self.bodies[n].kind == Kind::Cell {
+                    let t = self.bodies[n].type_index;
+                    self.bodies[a].contacts[t] += 1.0;
+                }
                 if self.bodies[n].kind == Kind::Cell
                     && self.bodies[n].type_index != self.bodies[a].type_index
                     && !self.bodies[a].dying
@@ -1292,7 +1403,7 @@ impl<const D: usize> Morphogenesis<D> {
                         }
                         if apical {
                             let (p, m) = (self.p(a), self.bodies[a].maturity);
-                            let rate = p.pump_rate;
+                            let rate = p.pump_rate * self.bodies[a].scale.pump;
                             let drive =
                                 p.pump_pressure + (p.pump_pressure_mature - p.pump_pressure) * m;
                             self.bodies[n].conductance += rate;
@@ -1492,7 +1603,8 @@ impl<const D: usize> Morphogenesis<D> {
                 continue;
             }
             if growing && b.volume > p.growth_min_fill * b.volume_target {
-                b.volume_target = (b.volume_target + dt * b.growth).min(2.0 * b.birth_volume);
+                b.volume_target =
+                    (b.volume_target + dt * b.growth * b.scale.growth).min(2.0 * b.birth_volume);
             }
             let ready = growing
                 && b.volume_target >= 2.0 * b.birth_volume
@@ -1576,6 +1688,7 @@ impl<const D: usize> Morphogenesis<D> {
             self.n_cells += 1;
             self.draw_growth(id);
             self.refresh_targets(id);
+            self.start_network(id);
             for q in self.ball(&at, reach) {
                 self.put(q, id);
                 self.bodies[id].anchor = q;
@@ -1647,6 +1760,10 @@ impl<const D: usize> Morphogenesis<D> {
         body.pull = self.bodies[id].pull;
         body.type_index = self.bodies[id].type_index;
         (body.polarity, body.maturity) = (pol, self.bodies[id].maturity);
+        body.base = self.bodies[id].base.clone();
+        body.scale = self.bodies[id].scale.clone();
+        body.bits = self.bodies[id].bits;
+        body.species = self.bodies[id].species.clone();
         (body.lining_mcs, body.detached_mcs) =
             (self.bodies[id].lining_mcs, self.bodies[id].detached_mcs);
         self.bodies.push(body);
@@ -1692,6 +1809,7 @@ impl<const D: usize> Morphogenesis<D> {
             let inherited = 0.5 * (mother / p.target_volume).ln();
             let fresh = 0.75f64.sqrt() * p.size_noise * self.gauss();
             self.bodies[me].type_index = self.draw_fate(mother_type);
+            self.adopt_network(me, mother_type);
             self.bodies[me].birth_volume = self.p(me).target_volume * (inherited + fresh).exp();
             self.bodies[me].volume_target = self.bodies[me].birth_volume;
             self.draw_growth(me);
@@ -2002,12 +2120,273 @@ impl<const D: usize> Morphogenesis<D> {
         }
     }
 
+    // ---- networks and fields ----------------------------------------------
+
+    /// Give a new cell its type's network state, if the type runs one.
+    fn start_network(&mut self, id: usize) {
+        let Some(k) = self.model.network_of[self.bodies[id].type_index] else {
+            return;
+        };
+        match &self.model.networks[k].kind {
+            network::Kind::Boolean(b) => {
+                let bits = b.initial(&mut self.rng);
+                self.bodies[id].bits = bits;
+            }
+            network::Kind::Ode(o) => self.bodies[id].species = o.init.clone(),
+        }
+    }
+
+    /// After a change of type, keep the network state if the new type runs
+    /// the same network, and start the new type's network otherwise.
+    fn adopt_network(&mut self, id: usize, old_type: usize) {
+        let new = self.model.network_of[self.bodies[id].type_index];
+        if new != self.model.network_of[old_type] {
+            self.bodies[id].bits = 0;
+            self.bodies[id].species.clear();
+            self.start_network(id);
+        }
+    }
+
+    fn observe(&self, id: usize, what: &network::Observable) -> f64 {
+        let b = &self.bodies[id];
+        match *what {
+            network::Observable::MatrixContact => b.touches_matrix,
+            network::Observable::LumenContact => b.touches_lumen,
+            network::Observable::TypeContact(t) => b.contacts.get(t).copied().unwrap_or(0.0),
+            network::Observable::Damage => b.damage,
+            network::Observable::RelativeVolume => b.volume / b.birth_volume.max(1.0),
+            network::Observable::Field(f) => self.grids[f].sample(&self.interior(&b.centroid())),
+        }
+    }
+
+    /// Lattice coordinates without the halo, as fields use them.
+    fn interior(&self, x: &[f64; D]) -> [f64; D] {
+        std::array::from_fn(|d| x[d] - PAD as f64)
+    }
+
+    /// Settle every field around the tissue.
+    fn diffuse(&mut self) {
+        if self.grids.is_empty() {
+            return;
+        }
+        let (mut lo, mut hi) = ([f64::MAX; D], [f64::MIN; D]);
+        for b in self
+            .bodies
+            .iter()
+            .filter(|b| b.alive && b.kind != Kind::Matrix && b.volume > 0.0)
+        {
+            let c = self.interior(&b.centroid());
+            let r = Self::radius(b.volume);
+            for d in 0..D {
+                lo[d] = lo[d].min(c[d] - r);
+                hi[d] = hi[d].max(c[d] + r);
+            }
+        }
+        if lo[0] > hi[0] {
+            return;
+        }
+        let fields = std::mem::take(&mut self.model.fields);
+        for (f, field) in fields.iter().enumerate() {
+            let sources: Vec<field::Source<D>> = self
+                .bodies
+                .iter()
+                .filter(|b| b.alive && b.kind == Kind::Cell && b.volume > 0.0)
+                .map(|b| field::Source {
+                    at: self.interior(&b.centroid()),
+                    secretion: field.secretion[b.type_index] * b.scale.secretion(f),
+                    uptake: field.uptake[b.type_index] * b.volume,
+                })
+                .filter(|s| s.secretion > 0.0 || s.uptake > 0.0)
+                .collect();
+            self.grids[f].solve(field, lo, hi, &sources);
+        }
+        self.model.fields = fields;
+    }
+
+    /// Chemotaxis up field gradients, added to the attractant's pull.
+    fn follow_fields(&mut self) {
+        if !self.model.fields.iter().any(field::Field::any_chemotaxis) {
+            return;
+        }
+        if !self.model.any(|t| t.chemotaxis) {
+            // `smell` did not run, so nothing else has set the pull.
+            self.bodies.iter_mut().for_each(|b| b.pull = [0.0; D]);
+        }
+        for id in 1..self.bodies.len() {
+            let b = &self.bodies[id];
+            if !b.alive || b.dying || b.kind != Kind::Cell {
+                continue;
+            }
+            let at = self.interior(&b.centroid());
+            let radius = Self::radius(b.birth_volume.max(1.0));
+            let mut add = [0.0; D];
+            for (f, field) in self.model.fields.iter().enumerate() {
+                let strength = field.chemotaxis[b.type_index];
+                if strength == 0.0 {
+                    continue;
+                }
+                let g = self.grids[f].gradient(&at);
+                let c = self.grids[f].sample(&at);
+                // Relative change across one cell radius, saturating at 1.
+                let sensed = g.map(|x| radius * x / (c.max(0.0) + field.half));
+                let cap = norm(&sensed).max(1.0);
+                (0..D).for_each(|d| add[d] += strength * sensed[d] / cap / radius);
+            }
+            let b = &mut self.bodies[id];
+            (0..D).for_each(|d| b.pull[d] += add[d]);
+        }
+    }
+
+    /// Run every cell's network for one update and apply its outputs.
+    fn signal(&mut self) {
+        if self.model.networks.is_empty() {
+            return;
+        }
+        let nets = std::mem::take(&mut self.model.networks);
+        let dt_mcs = self.model.shared().update_every;
+        let mut switches = Vec::new();
+        for id in 1..self.bodies.len() {
+            let b = &self.bodies[id];
+            if !b.alive || b.dying || b.kind != Kind::Cell {
+                continue;
+            }
+            let Some(k) = self.model.network_of[b.type_index] else {
+                continue;
+            };
+            let net = &nets[k];
+            let mut vars = net.vars().to_vec();
+            let mut bits = b.bits;
+            for input in &net.inputs {
+                let v = self.observe(id, &input.observable);
+                match input.sink {
+                    network::Sink::Node { index, threshold } => {
+                        bits = (bits & !(1 << index)) | (u64::from(v > threshold) << index);
+                    }
+                    network::Sink::Var { index, scale } => vars[index] = scale * v,
+                }
+            }
+            let dt = dt_mcs * net.time_per_mcs;
+            let mut species = std::mem::take(&mut self.bodies[id].species);
+            match &net.kind {
+                network::Kind::Boolean(bn) => {
+                    bn.advance(&mut bits, dt, &vars, net.held(), &mut self.rng)
+                }
+                network::Kind::Ode(o) => o.advance(&mut species, dt, &vars),
+            }
+            let mut scale = self.bodies[id].base.clone();
+            let (mut die, mut new_type) = (false, None);
+            for out in &net.outputs {
+                let on = net.is_on(bits, &species, out);
+                let k = if on { out.on } else { out.off };
+                match out.target {
+                    network::Target::Growth => scale.growth *= k,
+                    network::Target::Pump => scale.pump *= k,
+                    network::Target::Contact => scale.contact *= k,
+                    network::Target::Migration => scale.migration *= k,
+                    network::Target::Secretion(f) => scale.times_secretion(f, k),
+                    network::Target::Die => die |= on,
+                    network::Target::Become(t) => {
+                        if on {
+                            new_type = Some(t);
+                        }
+                    }
+                }
+            }
+            let b = &mut self.bodies[id];
+            (b.bits, b.species, b.scale) = (bits, species, scale);
+            b.dying |= die;
+            if let Some(t) = new_type {
+                if t != b.type_index {
+                    switches.push((id, t));
+                }
+            }
+        }
+        self.model.networks = nets;
+        for (id, t) in switches {
+            let old = self.bodies[id].type_index;
+            self.bodies[id].type_index = t;
+            self.refresh_targets(id);
+            self.adopt_network(id, old);
+        }
+        self.refresh_contact_scaled();
+    }
+
+    fn refresh_contact_scaled(&mut self) {
+        self.contact_scaled = self
+            .bodies
+            .iter()
+            .any(|b| b.alive && b.kind == Kind::Cell && b.scale.contact != 1.0);
+    }
+
+    /// Set one of a cell's base multipliers (`growth`, `pump`, `contact`,
+    /// `migration`, or `secretion:<field index>`). Network outputs multiply
+    /// onto it from the next update; without a network it applies at once.
+    pub fn set_scale(&mut self, id: usize, name: &str, value: f64) -> Result<(), String> {
+        let b = self
+            .bodies
+            .get_mut(id)
+            .filter(|b| b.alive && b.kind == Kind::Cell)
+            .ok_or_else(|| format!("no living cell {id}"))?;
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(format!(
+                "{name} must be finite and non-negative, got {value}"
+            ));
+        }
+        let field = name.strip_prefix("secretion:").map(str::parse::<usize>);
+        for s in [&mut b.base, &mut b.scale] {
+            match (name, &field) {
+                ("growth", _) => s.growth = value,
+                ("pump", _) => s.pump = value,
+                ("contact", _) => s.contact = value,
+                ("migration", _) => s.migration = value,
+                (_, Some(Ok(f))) => {
+                    let k = value / s.secretion(*f);
+                    s.times_secretion(*f, k);
+                }
+                _ => return Err(format!("unknown multiplier {name:?}")),
+            }
+        }
+        self.refresh_contact_scaled();
+        Ok(())
+    }
+
+    /// Change a cell's type at once, as a network's `become` output would.
+    pub fn set_type(&mut self, id: usize, type_index: usize) -> Result<(), String> {
+        if type_index >= self.model.types.len() {
+            return Err(format!("no cell type {type_index}"));
+        }
+        let b = self
+            .bodies
+            .get_mut(id)
+            .filter(|b| b.alive && b.kind == Kind::Cell)
+            .ok_or_else(|| format!("no living cell {id}"))?;
+        let old = b.type_index;
+        b.type_index = type_index;
+        self.refresh_targets(id);
+        self.adopt_network(id, old);
+        Ok(())
+    }
+
+    /// Start a cell's death, as a network's `die` output would.
+    pub fn kill(&mut self, id: usize) -> Result<(), String> {
+        let b = self
+            .bodies
+            .get_mut(id)
+            .filter(|b| b.alive && b.kind == Kind::Cell)
+            .ok_or_else(|| format!("no living cell {id}"))?;
+        b.dying = true;
+        Ok(())
+    }
+
     /// Everything that happens between blocks of `update_every` sweeps.
     pub fn update(&mut self) {
         self.fuse_lumens();
         let pairs = self.survey();
+        self.diffuse();
+        self.signal();
         self.grow_divide_die();
         self.smell();
+        self.follow_fields();
         self.pump();
         self.nucleate();
         self.update_links(&pairs);
@@ -2068,6 +2447,7 @@ impl<const D: usize> Morphogenesis<D> {
             labels,
             nuclei,
             bodies,
+            fields: self.grids.iter().map(field::Grid::values).collect(),
         }
     }
 
@@ -2669,6 +3049,358 @@ mod tests {
                 .map(|seed| {
                     let mut sim = Morphogenesis::<2>::new([160, 160], seed, m.clone()).unwrap();
                     // Pull the two apart before letting them go.
+                    let from = sim.bodies[2].centroid();
+                    let sites = sim.flood(sim.bodies[2].anchor, 2);
+                    let sign = if from[1] > sim.bodies[1].centroid()[1] {
+                        1
+                    } else {
+                        -1
+                    };
+                    sites.iter().for_each(|&q| sim.put(q, 0));
+                    for q in &sites {
+                        sim.put((*q as isize + sign * 30) as usize, 2);
+                    }
+                    sim.bodies[2].anchor = (sites[0] as isize + sign * 30) as usize;
+                    sim.run(RunLimits {
+                        max_mcs: 1500,
+                        max_cells: 2,
+                        tail_mcs: 1500,
+                        sample_every: 0,
+                    });
+                    let (a, b) = (sim.bodies[1].centroid(), sim.bodies[2].centroid());
+                    norm::<2>(&std::array::from_fn(|d| a[d] - b[d]))
+                })
+                .sum::<f64>()
+                / 4.0
+        };
+        let (pulled, idle) = (distance(20.0), distance(0.0));
+        assert!(pulled < 25.0 && idle > 35.0, "{pulled} vs {idle}");
+    }
+
+    // ---- networks, fields and per-cell multipliers ------------------------
+
+    fn boolean(bnd: &str, cfg: &str) -> network::Kind {
+        network::Kind::Boolean(network::BoolNet::parse(bnd, cfg).unwrap())
+    }
+
+    fn net(
+        kind: network::Kind,
+        inputs: Vec<network::Input>,
+        outputs: Vec<network::Output>,
+    ) -> network::Network {
+        network::Network {
+            name: "n".into(),
+            kind,
+            time_per_mcs: 0.01,
+            inputs,
+            outputs,
+        }
+    }
+
+    fn output(source: usize, target: network::Target, on: f64, off: f64) -> network::Output {
+        network::Output {
+            source,
+            threshold: 0.0,
+            target,
+            on,
+            off,
+        }
+    }
+
+    fn cells_at_end<const D: usize>(o: &Outcome<D>) -> Vec<Body<D>> {
+        o.snapshots
+            .last()
+            .unwrap()
+            .bodies
+            .iter()
+            .filter(|(_, b)| b.kind == Kind::Cell)
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_network_can_stop_growth() {
+        let grown = |stop: bool| {
+            let mut m = TissueModel::single(Params {
+                cycle_mcs: 400.0,
+                ..Params::default()
+            });
+            if stop {
+                let quiet = boolean(
+                    "Node Quiet { rate_up = 0; rate_down = 0; }",
+                    "Quiet.istate = 1;",
+                );
+                m.attach(
+                    net(
+                        quiet,
+                        vec![],
+                        vec![output(0, network::Target::Growth, 0.0, 1.0)],
+                    ),
+                    &[0],
+                );
+            }
+            let o = Morphogenesis::<2>::new([120, 120], 1, m)
+                .unwrap()
+                .run(RunLimits {
+                    max_mcs: 3000,
+                    max_cells: 8,
+                    tail_mcs: 0,
+                    sample_every: 0,
+                });
+            cells_at_end(&o).len()
+        };
+        assert!(grown(false) >= 4);
+        assert_eq!(grown(true), 1);
+    }
+
+    #[test]
+    fn a_network_can_switch_type() {
+        let still = Params {
+            divides: 0.0,
+            ..Params::default()
+        };
+        let mut m = TissueModel::new(vec![("a".into(), still.clone()), ("b".into(), still)]);
+        let switch = boolean("Node S { rate_up = 1; rate_down = 0; }", "S.istate = 0;");
+        m.attach(
+            net(
+                switch,
+                vec![],
+                vec![output(0, network::Target::Become(1), 1.0, 1.0)],
+            ),
+            &[0, 1],
+        );
+        let o = Morphogenesis::<2>::new([100, 100], 2, m)
+            .unwrap()
+            .run(RunLimits {
+                max_mcs: 1500,
+                max_cells: 1,
+                tail_mcs: 1500,
+                sample_every: 0,
+            });
+        let cells = cells_at_end(&o);
+        assert_eq!(cells.len(), 1);
+        // Mean waiting time is 1 network time unit = 100 MCS.
+        assert_eq!(cells[0].type_index, 1);
+        assert_eq!(cells[0].bits, 1);
+    }
+
+    #[test]
+    fn daughters_inherit_network_state() {
+        for seed in 0..6 {
+            let mut m = TissueModel::single(Params {
+                cycle_mcs: 400.0,
+                ..Params::default()
+            });
+            let coin = boolean(
+                "Node C { rate_up = 0; rate_down = 0; }",
+                "[C].istate = 0.5 [1], 0.5 [0];",
+            );
+            m.attach(net(coin, vec![], vec![]), &[0]);
+            let o = Morphogenesis::<2>::new([120, 120], seed, m)
+                .unwrap()
+                .run(RunLimits {
+                    max_mcs: 3000,
+                    max_cells: 6,
+                    tail_mcs: 0,
+                    sample_every: 0,
+                });
+            let bits: Vec<u64> = cells_at_end(&o).iter().map(|b| b.bits).collect();
+            assert!(bits.len() >= 4);
+            assert!(bits.iter().all(|&b| b == bits[0]), "seed {seed}: {bits:?}");
+        }
+    }
+
+    #[test]
+    fn cells_read_fields_through_inputs() {
+        let end_type = |level: f64| {
+            let still = Params {
+                divides: 0.0,
+                ..Params::default()
+            };
+            let mut m = TissueModel::new(vec![("a".into(), still.clone()), ("b".into(), still)]);
+            m.fields.push(field::Field {
+                name: "f".into(),
+                diffusion: 1.0,
+                decay: 0.0,
+                boundary: level,
+                coarse: 2,
+                margin: 4,
+                tolerance: 1e-6,
+                max_sweeps: 200,
+                secretion: vec![0.0, 0.0],
+                uptake: vec![0.0, 0.0],
+                chemotaxis: vec![0.0, 0.0],
+                half: 1.0,
+            });
+            let sense = boolean(
+                "Node High { rate_up = 0; rate_down = 0; }",
+                "High.istate = 0;",
+            );
+            m.attach(
+                net(
+                    sense,
+                    vec![network::Input {
+                        observable: network::Observable::Field(0),
+                        sink: network::Sink::Node {
+                            index: 0,
+                            threshold: 0.5,
+                        },
+                    }],
+                    vec![output(0, network::Target::Become(1), 1.0, 1.0)],
+                ),
+                &[0],
+            );
+            let o = Morphogenesis::<2>::new([100, 100], 3, m)
+                .unwrap()
+                .run(RunLimits {
+                    max_mcs: 50,
+                    max_cells: 1,
+                    tail_mcs: 50,
+                    sample_every: 0,
+                });
+            cells_at_end(&o)[0].type_index
+        };
+        assert_eq!(end_type(1.0), 1);
+        assert_eq!(end_type(0.0), 0);
+    }
+
+    /// dx/dt = c with c read from a field at 2: x reaches 3 at network time
+    /// 1.5, which is MCS 150 at 0.01 per MCS; the cell then starts dying.
+    #[test]
+    fn an_ode_network_times_a_death() {
+        let dying_at = |mcs: u64| {
+            let mut m = TissueModel::single(Params {
+                divides: 0.0,
+                ..Params::default()
+            });
+            m.fields.push(field::Field {
+                name: "f".into(),
+                diffusion: 1.0,
+                decay: 0.0,
+                boundary: 2.0,
+                coarse: 2,
+                margin: 4,
+                tolerance: 1e-9,
+                max_sweeps: 200,
+                secretion: vec![0.0],
+                uptake: vec![0.0],
+                chemotaxis: vec![0.0],
+                half: 1.0,
+            });
+            let ode =
+                network::OdeNet::new(&[("x".into(), 0.0, "c".into())], &[("c".into(), 0.0)], 0.01)
+                    .unwrap();
+            m.attach(
+                network::Network {
+                    name: "timer".into(),
+                    kind: network::Kind::Ode(ode),
+                    time_per_mcs: 0.01,
+                    inputs: vec![network::Input {
+                        observable: network::Observable::Field(0),
+                        sink: network::Sink::Var {
+                            index: 0,
+                            scale: 1.0,
+                        },
+                    }],
+                    outputs: vec![network::Output {
+                        source: 0,
+                        threshold: 3.0,
+                        target: network::Target::Die,
+                        on: 1.0,
+                        off: 1.0,
+                    }],
+                },
+                &[0],
+            );
+            let mut sim = Morphogenesis::<2>::new([100, 100], 4, m).unwrap();
+            sim.run(RunLimits {
+                max_mcs: mcs,
+                max_cells: 1,
+                tail_mcs: mcs,
+                sample_every: 0,
+            });
+            (sim.bodies[1].dying, sim.bodies[1].species[0])
+        };
+        let (before, x_before) = dying_at(140);
+        let (after, _) = dying_at(160);
+        assert!(!before && after, "x = {x_before} at MCS 140");
+        assert!((x_before - 2.8).abs() < 1e-6, "{x_before}");
+    }
+
+    #[test]
+    fn contact_multipliers_keep_energies_consistent() {
+        let p = Params {
+            apical_cos: -1.0,
+            cycle_mcs: 500.0,
+            ..Params::default()
+        };
+        let mut sim = Morphogenesis::<2>::new([120, 120], 5, TissueModel::single(p)).unwrap();
+        sim.run(RunLimits {
+            max_mcs: 2500,
+            max_cells: 6,
+            tail_mcs: 100,
+            sample_every: 0,
+        });
+        sim.set_scale(1, "contact", 1.7).unwrap();
+        sim.set_scale(2, "contact", 0.6).unwrap();
+        assert!(sim.contact_scaled);
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let q = sim.interface.list[sim.rng.gen_range(0..sim.interface.list.len())] as usize;
+            let s = Morphogenesis::<2>::step(q, sim.faces[sim.rng.gen_range(0..4)]);
+            let (a, b) = (sim.sites[q] as usize, sim.sites[s] as usize);
+            if a == b || sim.bodies[a].volume < 3.0 {
+                continue;
+            }
+            let x = sim.coord(q);
+            let before = sim.energy();
+            let (e, da, db) = sim.delta(q, &x, a, b);
+            sim.commit(q, &x, a, b, da, db);
+            let after = sim.energy();
+            assert!((after - before - e).abs() < 1e-6 * before.abs().max(1.0));
+            checked += 1;
+            if checked == 40 {
+                break;
+            }
+        }
+        assert_eq!(checked, 40);
+        sim.set_scale(1, "contact", 1.0).unwrap();
+        sim.set_scale(2, "contact", 1.0).unwrap();
+        assert!(!sim.contact_scaled);
+    }
+
+    #[test]
+    fn chemotaxis_climbs_a_secreted_field() {
+        let distance = |chemotaxis: f64| {
+            let source = Params {
+                divides: 0.0,
+                ..Params::default()
+            };
+            let seeker = Params {
+                divides: 0.0,
+                ..Params::default()
+            };
+            let mut m =
+                TissueModel::new(vec![("source".into(), source), ("seeker".into(), seeker)]);
+            m.founders = vec![0, 1];
+            m.set_adhesion(0, 1, 1.6);
+            m.fields.push(field::Field {
+                name: "attractant".into(),
+                diffusion: 4.0,
+                decay: 0.01,
+                boundary: 0.0,
+                coarse: 2,
+                margin: 20,
+                tolerance: 1e-6,
+                max_sweeps: 300,
+                secretion: vec![1.0, 0.0],
+                uptake: vec![0.0, 0.0],
+                chemotaxis: vec![0.0, chemotaxis],
+                half: 0.01,
+            });
+            (0..4)
+                .map(|seed| {
+                    let mut sim = Morphogenesis::<2>::new([160, 160], seed, m.clone()).unwrap();
                     let from = sim.bodies[2].centroid();
                     let sites = sim.flood(sim.bodies[2].anchor, 2);
                     let sign = if from[1] > sim.bodies[1].centroid()[1] {
