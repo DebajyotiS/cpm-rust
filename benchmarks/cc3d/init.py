@@ -2,8 +2,10 @@
 
 Cells are Voronoi regions of N random seeds inside a ball of volume N*V, so
 every cell starts near the target volume. Each region is cut to its largest
-face-connected piece so that all three codes accept the start (cpm.CPM checks
-connectivity on load). Writes labels (uint32, C-order) and per-cell types.
+face-connected piece, then regrown from its seed one simple point at a time so
+that it has the topology of a ball: digitising a Voronoi cell inside a sphere
+can leave a tunnel through it, and both cpm-rust engines refuse such a start.
+Writes labels (uint32, C-order) and per-cell types.
 
 Usage: python init.py OUT_PREFIX N L SEED N_TYPES [V]
 """
@@ -13,6 +15,63 @@ import sys
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
+
+FACE = ndimage.generate_binary_structure(3, 1)
+FULL = np.ones((3, 3, 3), dtype=bool)
+# The 18 neighbours without the 8 corners, where the object's pieces count.
+GEODESIC = ndimage.generate_binary_structure(3, 2)
+GEODESIC[1, 1, 1] = False
+CENTRE_FACES = FACE.copy()
+CENTRE_FACES[1, 1, 1] = False
+
+
+def simple(cube: np.ndarray) -> bool:
+    """Whether the centre of a 3x3x3 block is a simple point of the object in
+    it (6-connected object, 26-connected background; Bertrand-Malandain)."""
+    obj = cube & GEODESIC
+    comp, _ = ndimage.label(obj, structure=FACE)
+    touching = np.unique(comp[CENTRE_FACES & obj])
+    if len(touching) != 1:
+        return False
+    back = ~cube
+    back[1, 1, 1] = False
+    _, k = ndimage.label(back, structure=FULL)
+    return k == 1
+
+
+def make_balls(labels: np.ndarray, seeds: np.ndarray, centre: float) -> int:
+    """Regrow every cell inside its region from the site nearest its seed,
+    adding only simple points. Returns how many sites became medium."""
+    dropped = 0
+    for cid, sl in enumerate(ndimage.find_objects(labels), start=1):
+        if sl is None:
+            continue
+        sl = tuple(slice(s.start - 1, s.stop + 1) for s in sl)
+        region = labels[sl] == cid
+        pts = np.argwhere(region)
+        origin = np.array([s.start for s in sl])
+        d = np.linalg.norm(pts + origin - centre - seeds[cid - 1], axis=1)
+        grown = np.zeros_like(region)
+        grown[tuple(pts[np.argmin(d)])] = True
+        todo = [tuple(p) for p in pts]
+        while True:
+            left = []
+            for p in todo:
+                if grown[p]:
+                    continue
+                x, y, z = p
+                cube = grown[x - 1 : x + 2, y - 1 : y + 2, z - 1 : z + 2].copy()
+                cube[1, 1, 1] = False
+                if cube.any() and simple(cube):
+                    grown[p] = True
+                else:
+                    left.append(p)
+            if len(left) == len(todo):
+                break
+            todo = left
+        dropped += int(region.sum() - grown.sum())
+        labels[sl][region & ~grown] = 0
+    return dropped
 
 
 def packed_ball(n: int, side: int, seed: int, n_types: int, v: int = 500):
@@ -52,6 +111,7 @@ def packed_ball(n: int, side: int, seed: int, n_types: int, v: int = 500):
             sizes = np.bincount(comp.ravel())[1:]
             mask = comp == (1 + np.argmax(sizes))
         out[sl][mask] = cid
+    make_balls(out, seeds, centre)
     # Renumber contiguously, in case a cell vanished.
     ids = np.unique(out[out > 0])
     remap = np.zeros(int(out.max()) + 1, dtype=np.uint32)

@@ -16,13 +16,24 @@
 //! T_6(x, losing cell) == 1   and   T_26(x, complement) == 1
 //! ```
 //!
-//! i.e. the losing cell's own members, within the full 3x3(x3) neighbourhood,
-//! must form exactly one connected component under *cell* adjacency (4 in
-//! 2D, 6 in 3D) that actually touches `x`; everything that is *not* the
-//! losing cell must form exactly one connected component under the
-//! complementary adjacency (8 in 2D, 26 in 3D). Some presentations state it
-//! with the subscripts swapped, which fails for this project's (6, 26)
-//! connectivity pairing.
+//! i.e. the losing cell's own members, within the *geodesic* neighbourhood
+//! (the 8 neighbours in 2D, the 18 non-corner neighbours in 3D), must form
+//! exactly one connected component under *cell* adjacency (4 in 2D, 6 in 3D)
+//! that actually touches `x`; everything that is *not* the losing cell, in
+//! the full 3x3(x3) neighbourhood, must form exactly one connected component
+//! under the complementary adjacency (8 in 2D, 26 in 3D). Some presentations
+//! state it with the subscripts swapped, which fails for this project's
+//! (6, 26) connectivity pairing.
+//!
+//! The 3D restriction to 18 neighbours matters. A corner neighbour is
+//! face-adjacent to three edge neighbours, so counting the object's pieces
+//! over all 26 can join two pieces through a corner that are really
+//! separate: removing `x` then cuts a ring that runs round an edge
+//! neighbour, and the test calls it simple. With the 26-neighbour count,
+//! random sequences of "simple" moves changed a cell's Euler characteristic
+//! freely; with 18 it stays fixed (`simple_moves_keep_the_euler_characteristic`).
+//! In 2D the two definitions agree, because a diagonal neighbour only touches
+//! the face neighbours.
 //!
 //! Sources: Bertrand & Malandain, "Simple points, topological numbers and
 //! geodesic neighborhoods in cubic grids" (Pattern Recognition Letters 15,
@@ -104,7 +115,13 @@ pub fn is_simple_point<const D: usize>(offsets: &[[i32; D]], object: &[bool]) ->
         return false;
     }
 
-    let object_components = flood_components(offsets, object, is_face_adjacent::<D>);
+    // The object's pieces are counted in the geodesic neighbourhood: no 3D corners.
+    let geodesic: Vec<bool> = object
+        .iter()
+        .zip(offsets)
+        .map(|(&b, o)| b && o.iter().map(|x| x.abs()).sum::<i32>() <= 2)
+        .collect();
+    let object_components = flood_components(offsets, &geodesic, is_face_adjacent::<D>);
     let touching_origin = object_components
         .iter()
         .filter(|component| {
@@ -245,6 +262,9 @@ pub struct FastChecker {
     full_adj: Vec<u32>,
     origin_face_mask: u32,
     full_mask: u32,
+    /// Neighbours in the geodesic neighbourhood (all 8 in 2D, the 18
+    /// non-corner ones in 3D), where the object's pieces are counted.
+    geodesic_mask: u32,
 }
 
 impl FastChecker {
@@ -262,6 +282,11 @@ impl FastChecker {
             full_adj: adjacency_bitmasks(offsets, is_full_adjacent::<D>),
             origin_face_mask,
             full_mask: (1u64 << n) as u32 - 1,
+            geodesic_mask: offsets
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.iter().map(|x| x.abs()).sum::<i32>() <= 2)
+                .fold(0u32, |mask, (i, _)| mask | (1 << i)),
         }
     }
 
@@ -279,8 +304,12 @@ impl FastChecker {
         if component_count_mask(complement_mask, self.n, &self.full_adj) != 1 {
             return false;
         }
-        touching_component_count_mask(object_mask, self.origin_face_mask, self.n, &self.face_adj)
-            == 1
+        touching_component_count_mask(
+            object_mask & self.geodesic_mask,
+            self.origin_face_mask,
+            self.n,
+            &self.face_adj,
+        ) == 1
     }
 }
 
@@ -634,5 +663,111 @@ mod tests {
         let mut object = [false; 26];
         object[idx([1, 1, 1])] = true;
         assert!(!is_simple_point(&offsets, &object));
+
+        // Two face neighbours joined only through a corner: with x they
+        // close a ring round the edge site (1,1,0). Removing x cuts the ring
+        // and so changes topology: not simple. Counting pieces over all 26
+        // neighbours joins them through (1,1,1) and wrongly accepts this.
+        let mut object = [false; 26];
+        for o in [[1, 0, 0], [1, 0, 1], [1, 1, 1], [0, 1, 1], [0, 1, 0]] {
+            object[idx(o)] = true;
+        }
+        assert!(!is_simple_point(&offsets, &object));
+        let pattern = (0..26).fold(0u32, |m, i| m | (u32::from(object[i]) << i));
+        assert!(!direct_checker_3d().is_simple(pattern));
+    }
+
+    /// Euler characteristic of a face-connected object with a 26-connected
+    /// complement: voxels - face pairs + full 2x2 squares - full 2x2x2 cubes.
+    fn euler_6_26(m: &[bool], n: usize) -> i64 {
+        let at = |x: usize, y: usize, z: usize| m[(x * n + y) * n + z];
+        let (mut v, mut e, mut f, mut c) = (0i64, 0i64, 0i64, 0i64);
+        for x in 0..n {
+            for y in 0..n {
+                for z in 0..n {
+                    if !at(x, y, z) {
+                        continue;
+                    }
+                    v += 1;
+                    let (px, py, pz) = (x + 1 < n, y + 1 < n, z + 1 < n);
+                    e += i64::from(px && at(x + 1, y, z));
+                    e += i64::from(py && at(x, y + 1, z));
+                    e += i64::from(pz && at(x, y, z + 1));
+                    f += i64::from(
+                        px && py && at(x + 1, y, z) && at(x, y + 1, z) && at(x + 1, y + 1, z),
+                    );
+                    f += i64::from(
+                        px && pz && at(x + 1, y, z) && at(x, y, z + 1) && at(x + 1, y, z + 1),
+                    );
+                    f += i64::from(
+                        py && pz && at(x, y + 1, z) && at(x, y, z + 1) && at(x, y + 1, z + 1),
+                    );
+                    c += i64::from(
+                        px && py
+                            && pz
+                            && [
+                                (1, 0, 0),
+                                (0, 1, 0),
+                                (0, 0, 1),
+                                (1, 1, 0),
+                                (1, 0, 1),
+                                (0, 1, 1),
+                                (1, 1, 1),
+                            ]
+                            .iter()
+                            .all(|&(a, b, d)| at(x + a, y + b, z + d)),
+                    );
+                }
+            }
+        }
+        v - e + f - c
+    }
+
+    /// Adding or removing simple points never changes a cell's topology, so
+    /// a long random walk of such moves keeps a ball's Euler characteristic
+    /// at 1. With pieces counted over all 26 neighbours it drifts below 0
+    /// within a few thousand moves.
+    #[test]
+    fn simple_moves_keep_the_euler_characteristic() {
+        let checker = direct_checker_3d();
+        let offsets = canonical_offsets_3d();
+        let n = 22usize;
+        let mut m = vec![false; n * n * n];
+        for x in 7..15 {
+            for y in 7..15 {
+                for z in 7..15 {
+                    m[(x * n + y) * n + z] = true;
+                }
+            }
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let pattern = |m: &[bool], x: usize, y: usize, z: usize| {
+            offsets.iter().enumerate().fold(0u32, |p, (i, o)| {
+                let (a, b, c) = (x as i32 + o[0], y as i32 + o[1], z as i32 + o[2]);
+                p | (u32::from(m[((a as usize) * n + b as usize) * n + c as usize]) << i)
+            })
+        };
+        let mut moves = 0;
+        for _ in 0..60_000 {
+            let (x, y, z) = (
+                rng.gen_range(1..n - 1),
+                rng.gen_range(1..n - 1),
+                rng.gen_range(1..n - 1),
+            );
+            let i = (x * n + y) * n + z;
+            // The pattern is the same whether x is being added or removed.
+            if checker.is_simple(pattern(&m, x, y, z)) {
+                if m[i] && m.iter().filter(|&&b| b).count() > 20 {
+                    m[i] = false;
+                    moves += 1;
+                } else if !m[i] && (x > 1 && y > 1 && z > 1 && x < n - 2 && y < n - 2 && z < n - 2)
+                {
+                    m[i] = true;
+                    moves += 1;
+                }
+            }
+            assert_eq!(euler_6_26(&m, n), 1, "after {moves} moves");
+        }
+        assert!(moves > 5_000, "{moves}");
     }
 }

@@ -784,14 +784,28 @@ impl<const D: usize> Morphogenesis<D> {
             self.refresh_targets(id);
             self.start_network(id);
         }
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
         for (k, &l) in labels.iter().enumerate() {
             if l != 0 {
                 let q = flat_of(k);
                 self.put(q, l as usize);
                 self.bodies[l as usize].anchor = q;
+                members[l as usize].push(q);
             }
         }
         self.touched_edge = false;
+        // The engine keeps each cell's topology from here on, so every cell
+        // has to start as a ball.
+        for (id, sites) in members.iter().enumerate().skip(1) {
+            if sites.is_empty() {
+                return Err(format!("cell {id} has no sites"));
+            }
+            if !crate::connectivity::is_ball(sites, &self.shell, Self::step, |p| self.simple(p)) {
+                return Err(format!(
+                    "cell {id} is not a ball: it is in pieces or has a tunnel or a cavity"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1224,10 +1238,23 @@ impl<const D: usize> Morphogenesis<D> {
     }
 
     fn pattern(&self, q: usize) -> u32 {
-        let id = self.sites[q];
+        self.pattern_of(q, self.sites[q] as usize)
+    }
+
+    /// Which neighbours of `q` belong to `id`.
+    fn pattern_of(&self, q: usize, id: usize) -> u32 {
+        let id = id as u32;
         self.shell.iter().enumerate().fold(0, |m, (i, &o)| {
             m | (u32::from(self.sites[Self::step(q, o)] == id) << i)
         })
+    }
+
+    fn simple(&self, pattern: u32) -> bool {
+        if D == 2 {
+            self.table_2d.is_simple(pattern as u8)
+        } else {
+            simple_point_table_3d().is_simple(pattern)
+        }
     }
 
     /// Cells keep their topology; lumens only have to stay in one piece.
@@ -1236,9 +1263,17 @@ impl<const D: usize> Morphogenesis<D> {
         match body.kind {
             Kind::Matrix => true,
             Kind::Lumen => body.volume <= 1.0 || self.checker.stays_connected(self.pattern(q)),
-            Kind::Cell if D == 2 => self.table_2d.is_simple(self.pattern(q) as u8),
-            Kind::Cell => simple_point_table_3d().is_simple(self.pattern(q)),
+            Kind::Cell => self.simple(self.pattern(q)),
         }
+    }
+
+    /// A cell may gain `q` only if that keeps its topology: no ring closed
+    /// round another body, no shell closed round a pocket. The test is the
+    /// losing cell's, applied to the gaining cell. With both, every move is
+    /// allowed exactly when its reverse is. Lumens and matrix may gain
+    /// anything; a body cannot be split by gaining a site.
+    fn may_gain(&self, q: usize, b: usize) -> bool {
+        self.bodies[b].kind != Kind::Cell || self.simple(self.pattern_of(q, b))
     }
 
     // ---- Monte Carlo ----------------------------------------------------
@@ -1309,8 +1344,8 @@ impl<const D: usize> Morphogenesis<D> {
         if e > 0.0 && self.rng.gen::<f64>() >= (-e).exp() {
             return;
         }
-        // Checked last because it is needed only for moves that would pass.
-        if self.may_lose(q) && !self.tears_wall(q, a, b) {
+        // Checked last because they are needed only for moves that would pass.
+        if self.may_lose(q) && self.may_gain(q, b) && !self.tears_wall(q, a, b) {
             self.commit(q, &x, a, b, da, db);
             if let Some(t) = self.copied_at.get_mut(q) {
                 *t = self.mcs as u32;
@@ -1508,7 +1543,13 @@ impl<const D: usize> Morphogenesis<D> {
             })
             .collect();
         for &((killer, target), faces) in attacks {
-            let hit = dt * faces * strength[killer] * self.p(target).vulnerability;
+            let mut hit = dt * faces * strength[killer] * self.p(target).vulnerability;
+            // Vigour falls in steps of one update; do not let the last step
+            // overshoot the capacity.
+            let capacity = self.p(killer).kill_capacity;
+            if capacity > 0.0 {
+                hit = hit.min((capacity - self.bodies[killer].dealt).max(0.0));
+            }
             self.bodies[target].damage += hit;
             self.bodies[killer].dealt += hit;
         }
@@ -1675,16 +1716,27 @@ impl<const D: usize> Morphogenesis<D> {
     }
 
     /// Hand a dying cell's last sites to whatever surrounds them.
+    /// Hand a dead cell's sites to its neighbours from the outside in. A
+    /// neighbouring cell takes a site only if that keeps it a ball. Sites no
+    /// cell can take go to the matrix, which the Monte Carlo then fills.
     fn remove(&mut self, id: usize) {
         let mut left = self.flood(self.bodies[id].anchor, id);
+        let mut stuck = false;
         while !left.is_empty() {
             let before = left.len();
             left.retain(|&q| {
-                let heir = self
+                let around = self
                     .faces
                     .iter()
-                    .map(|&o| self.sites[Self::step(q, o)] as usize)
-                    .find(|&n| n != id);
+                    .map(|&o| self.sites[Self::step(q, o)] as usize);
+                let heir = if stuck {
+                    around
+                        .clone()
+                        .find(|&n| n != id && self.bodies[n].kind != Kind::Cell)
+                        .or(Some(0))
+                } else {
+                    around.clone().find(|&n| n != id && self.may_gain(q, n))
+                };
                 if let Some(n) = heir {
                     self.nuclei[q] = 0;
                     self.put(q, n);
@@ -1692,7 +1744,7 @@ impl<const D: usize> Morphogenesis<D> {
                 heir.is_none()
             });
             if left.len() == before {
-                break;
+                stuck = true;
             }
         }
         self.bodies[id].alive = false;
@@ -1808,7 +1860,6 @@ impl<const D: usize> Morphogenesis<D> {
             (0..D)
                 .for_each(|d| axis[d] = axis[d] / m * tilt.cos() + pol[d] / strength * tilt.sin());
         }
-        let m = norm(&axis) + 1e-12;
         let centre = self.bodies[id].centroid();
         let sites = self.flood(self.bodies[id].anchor, id);
         let child = self.bodies.len();
@@ -1826,41 +1877,7 @@ impl<const D: usize> Morphogenesis<D> {
             (self.bodies[id].lining_mcs, self.bodies[id].detached_mcs);
         self.bodies.push(body);
         self.n_cells += 1;
-        for &q in &sites {
-            let x = self.coord(q);
-            if (0..D)
-                .map(|d| (x[d] - centre[d]) * axis[d] / m)
-                .sum::<f64>()
-                > 0.0
-            {
-                self.put(q, child);
-            }
-        }
-        // A bent cell can be cut into more than two pieces. Each daughter
-        // keeps its largest; strays join the sister.
-        for (me, sister) in [(id, child), (child, id)] {
-            let mut best: Vec<usize> = Vec::new();
-            let mut strays = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for &q in &sites {
-                if self.sites[q] as usize == me && !seen.contains(&q) {
-                    let piece = self.flood(q, me);
-                    seen.extend(piece.iter().copied());
-                    if piece.len() > best.len() {
-                        strays.append(&mut best);
-                        best = piece;
-                    } else {
-                        strays.extend(piece);
-                    }
-                }
-            }
-            for q in strays {
-                self.put(q, sister);
-            }
-            if let Some(&q) = best.first() {
-                self.bodies[me].anchor = q;
-            }
-        }
+        self.split(id, child, &sites, &centre, &axis);
         let mother = self.bodies[id].birth_volume;
         let mother_type = self.bodies[id].type_index;
         for me in [id, child] {
@@ -1882,6 +1899,55 @@ impl<const D: usize> Morphogenesis<D> {
                     let v = &mut self.bodies[me].polarity[d];
                     *v = (1.0 - p.midbody_polarity) * *v + p.midbody_polarity * sign * gap[d] / m;
                 }
+            }
+        }
+    }
+
+    /// Move the sites on the far side of the cleavage plane from `id` to the
+    /// empty `child`, one simple point at a time, so both daughters stay
+    /// balls. The child starts at the site farthest from the plane and grows
+    /// towards it. A site that cannot move yet is retried on the next pass;
+    /// the few that never can stay with the mother.
+    fn split(
+        &mut self,
+        id: usize,
+        child: usize,
+        sites: &[usize],
+        centre: &[f64; D],
+        axis: &[f64; D],
+    ) {
+        let along = |sim: &Self, q: usize| {
+            let x = sim.coord(q);
+            (0..D).map(|d| (x[d] - centre[d]) * axis[d]).sum::<f64>()
+        };
+        let mut far: Vec<(f64, usize)> = sites
+            .iter()
+            .map(|&q| (along(self, q), q))
+            .filter(|&(s, _)| s > 0.0)
+            .collect();
+        far.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut far: Vec<usize> = far.into_iter().map(|(_, q)| q).collect();
+        let mut started = false;
+        loop {
+            let before = far.len();
+            far.retain(|&q| {
+                // The first site needs no neighbour in the child.
+                let joins = !started || self.may_gain(q, child);
+                if joins && self.may_lose(q) {
+                    self.put(q, child);
+                    started = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if far.len() == before {
+                break;
+            }
+        }
+        for me in [id, child] {
+            if let Some(&q) = sites.iter().find(|&&q| self.sites[q] as usize == me) {
+                self.bodies[me].anchor = q;
             }
         }
     }
@@ -2029,14 +2095,15 @@ impl<const D: usize> Morphogenesis<D> {
     }
 
     /// The topology rule lets a cell trail a one-site thread through fluid,
-    /// which no membrane would sustain. Cut threads, keep the largest piece.
+    /// which no membrane would sustain. Trim threads from the tip inwards.
+    /// Only simple points are trimmed, so the cell stays a ball, and each
+    /// trimmed site exposes the next one to the same test.
     fn cut_threads(&mut self) {
         if D == 2 {
             return;
         }
-        let mut touched: HashMap<usize, Vec<usize>> = HashMap::new();
-        for q in self.interface.list.clone() {
-            let q = q as usize;
+        let mut queue: Vec<usize> = self.interface.list.iter().map(|&q| q as usize).collect();
+        while let Some(q) = queue.pop() {
             let a = self.sites[q] as usize;
             if self.bodies[a].kind != Kind::Cell
                 || self.nuclei[q] != 0
@@ -2054,52 +2121,24 @@ impl<const D: usize> Morphogenesis<D> {
                     heir = n;
                 }
             }
-            if own <= 2 && fluid >= 3 && !self.joins_lumens(q, heir) {
+            if own <= 2 && fluid >= 3 && !self.joins_lumens(q, heir) && self.may_lose(q) {
                 self.put(q, heir);
-                let around = self.faces.iter().map(|&o| Self::step(q, o));
-                touched.entry(a).or_default().extend(around);
-            }
-        }
-        let mut cells: Vec<_> = touched.into_iter().collect();
-        cells.sort_unstable();
-        for (a, starts) in cells {
-            let mut pieces: Vec<Vec<usize>> = Vec::new();
-            for s in starts {
-                if self.sites[s] as usize == a && !pieces.iter().any(|p| p.contains(&s)) {
-                    let piece = self.flood(s, a);
-                    pieces.push(piece);
-                }
-            }
-            pieces.sort_by_key(|p| std::cmp::Reverse(p.len()));
-            for piece in pieces.iter().skip(1) {
-                let mut around: Vec<usize> = Vec::new();
-                for &q in piece {
-                    for &o in &self.faces {
-                        let n = self.sites[(q as isize + o) as usize] as usize;
-                        if n != a && !around.contains(&n) {
-                            around.push(n);
-                        }
+                if self.bodies[a].anchor == q {
+                    if let Some(n) = self
+                        .faces
+                        .iter()
+                        .map(|&o| Self::step(q, o))
+                        .find(|&n| self.sites[n] as usize == a)
+                    {
+                        self.bodies[a].anchor = n;
                     }
                 }
-                let mut heir = around.first().copied();
-                let is = |n: usize, k: Kind| self.bodies[n].kind == k;
-                let cell = around.iter().copied().find(|&n| is(n, Kind::Cell));
-                let between = around.iter().filter(|&&n| is(n, Kind::Lumen)).count() > 1;
-                // This is housekeeping and must not open a wall: a scrap
-                // between two lumens goes to a cell or stays in place.
-                if between && cell.is_none() {
-                    continue;
-                }
-                if between || self.p(a).seals_lumens > 0.5 {
-                    heir = cell.or(heir);
-                }
-                for &q in piece {
-                    self.nuclei[q] = 0;
-                    self.put(q, heir.unwrap_or(0));
-                }
-            }
-            if let Some(&q) = pieces.first().and_then(|p| p.first()) {
-                self.bodies[a].anchor = q;
+                queue.extend(
+                    self.faces
+                        .iter()
+                        .map(|&o| Self::step(q, o))
+                        .filter(|&n| self.sites[n] as usize == a),
+                );
             }
         }
     }
@@ -3168,8 +3207,10 @@ mod tests {
                 .sum::<f64>()
                 / 4.0
         };
-        let (pulled, idle) = (distance(20.0), distance(0.0));
-        assert!(pulled < 25.0 && idle > 35.0, "{pulled} vs {idle}");
+        // A strength at which cells keep their volume. Stronger pulls make
+        // the seeker spread over the field.
+        let (pulled, idle) = (distance(3.0), distance(0.0));
+        assert!(pulled < 15.0 && idle > 30.0, "{pulled} vs {idle}");
     }
 
     // ---- networks, fields and per-cell multipliers ------------------------

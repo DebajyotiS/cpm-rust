@@ -35,20 +35,23 @@ Fixed costs per run (median over runs), seconds:
 BENCHMARK 2: two-type sorting, 256 cells, 96^3, 5 seeds, same start per seed
 start: heterotypic fraction 0.513, B share of outer surface 0.493
 variant, MCS | heterotypic contact fraction | B share of outer surface | energy | fragmented cells | ms/MCS
-cc3d_fast, 200 | 0.426 ± 0.011 | 0.604 ± 0.037 | 556267 ± 3801 | 0.2 | 69.7 (n=5)
-cc3d_conn, 200 | 0.425 ± 0.011 | 0.605 ± 0.039 | 556220 ± 3817 | 0.0 | 422.7 (n=5)
-cpm_uniform, 200 | 0.425 ± 0.011 | 0.604 ± 0.038 | 556013 ± 3969 | 0.0 | 30.1 (n=5)
-cpm_edge, 200 | 0.425 ± 0.012 | 0.607 ± 0.038 | 555943 ± 4032 | 0.0 | 5.5 (n=5)
-morph_wide, 200 | 0.324 ± 0.013 | 0.772 ± 0.046 | 548351 ± 6200 | 0.0 | 24.9 (n=5)
-cc3d_fast, 1000 | 0.402 ± 0.012 | 0.643 ± 0.042 | 545786 ± 4647 | 0.0 | 69.0 (n=5)
-cc3d_conn, 1000 | 0.402 ± 0.011 | 0.642 ± 0.043 | 545779 ± 4653 | 0.0 | 410.6 (n=5)
-cpm_uniform, 1000 | 0.404 ± 0.012 | 0.643 ± 0.047 | 545705 ± 5276 | 0.0 | 29.7 (n=5)
-cpm_edge, 1000 | 0.399 ± 0.009 | 0.645 ± 0.043 | 544717 ± 4774 | 0.0 | 5.7 (n=5)
-morph_wide, 1000 | 0.254 ± 0.016 | 0.883 ± 0.033 | 514945 ± 5023 | 0.0 | 24.6 (n=5)
-paired difference in heterotypic fraction at 1000 MCS, cpm_uniform - cc3d_fast: +0.0013 ± 0.0015 (SE, n=5)
-paired difference in heterotypic fraction at 1000 MCS, cpm_edge - cc3d_fast: -0.0036 ± 0.0020 (SE, n=5)
-paired difference in heterotypic fraction at 1000 MCS, morph_wide - cc3d_fast: -0.1485 ± 0.0067 (SE, n=5)
-paired difference in heterotypic fraction at 1000 MCS, cc3d_conn - cc3d_fast: -0.0006 ± 0.0011 (SE, n=5)
+cc3d_fast, 200 | 0.427 ± 0.011 | 0.605 ± 0.038 | 556128 ± 3952 | 0.2 | 95.4 (n=5)
+cc3d_conn, 200 | 0.424 ± 0.011 | 0.602 ± 0.039 | 556249 ± 3966 | 0.0 | 457.5 (n=5)
+cpm_uniform, 200 | 0.427 ± 0.011 | 0.605 ± 0.035 | 556312 ± 3887 | 0.0 | 35.6 (n=5)
+cpm_edge, 200 | 0.425 ± 0.011 | 0.605 ± 0.038 | 556092 ± 3680 | 0.0 | 6.1 (n=5)
+morph_wide, 200 | 0.325 ± 0.014 | 0.768 ± 0.048 | 548930 ± 6199 | 0.0 | 29.4 (n=5)
+morph_ref, 200 | 0.427 ± 0.012 | 0.606 ± 0.039 | 556364 ± 4228 | 0.0 | 13.2 (n=5)
+cc3d_fast, 1000 | 0.402 ± 0.013 | 0.644 ± 0.038 | 545658 ± 4472 | 1.0 | 81.9 (n=5)
+cc3d_conn, 1000 | 0.402 ± 0.012 | 0.639 ± 0.043 | 546273 ± 4676 | 0.0 | 435.7 (n=5)
+cpm_uniform, 1000 | 0.403 ± 0.013 | 0.643 ± 0.040 | 545921 ± 4665 | 0.0 | 28.4 (n=5)
+cpm_edge, 1000 | 0.401 ± 0.014 | 0.644 ± 0.044 | 545444 ± 5444 | 0.0 | 6.4 (n=5)
+morph_wide, 1000 | 0.256 ± 0.017 | 0.878 ± 0.044 | 516304 ± 7324 | 0.0 | 23.7 (n=5)
+morph_ref, 1000 | 0.401 ± 0.013 | 0.649 ± 0.046 | 545033 ± 5004 | 0.0 | 7.6 (n=5)
+paired difference in heterotypic fraction at 1000 MCS, cpm_uniform - cc3d_fast: +0.0010 ± 0.0019 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, cpm_edge - cc3d_fast: -0.0012 ± 0.0017 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, morph_wide - cc3d_fast: -0.1463 ± 0.0071 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, morph_ref - cc3d_fast: -0.0015 ± 0.0024 (SE, n=5)
+paired difference in heterotypic fraction at 1000 MCS, cc3d_conn - cc3d_fast: +0.0004 ± 0.0008 (SE, n=5)
 
 BENCHMARK 3: growth with division to 256 cells, 96³
 variant: final cells at MCS | wall s to finish (excl. first 50 MCS) | ms/MCS over the last 500 MCS | lumens, lumen volume

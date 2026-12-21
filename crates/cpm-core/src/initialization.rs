@@ -128,6 +128,32 @@ fn place_explicit<const D: usize>(
             )));
         }
     }
+    // The connectivity check keeps each cell's topology from here on, so a
+    // cell has to start as a ball: no tunnels, no cavities.
+    {
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); n_cells];
+        lattice.each_interior_coord(|coord| {
+            let flat = lattice.flat_index(coord);
+            let id = lattice.get(flat);
+            if id != 0 {
+                members[index_of(id)].push(flat);
+            }
+        });
+        for (i, sites) in members.iter().enumerate() {
+            if !crate::connectivity::is_ball(
+                sites,
+                &cpm.topology_offsets,
+                |q, o| lattice.neighbour(q, o),
+                crate::connectivity::is_simple::<D>,
+            ) {
+                return Err(InitError(format!(
+                    "cell {} has a tunnel or a cavity — every explicitly-placed \
+                     cell must start with the topology of a ball",
+                    i + 1
+                )));
+            }
+        }
+    }
 
     cpm.state = State::with_cells(lattice, cells);
     cpm.state.volume = volume;
