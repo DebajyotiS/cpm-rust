@@ -1050,3 +1050,142 @@ fn production_global_energy(digits: &[u8; SITES2], p: &TwoCellParams) -> f64 {
     cpm.state.interface = interface.to_vec();
     cpm.terms.global_energy(&cpm.state)
 }
+
+// ---------------------------------------------------------------------
+// Two cells + medium, 4x4, connectivity ON: the restricted distribution
+// ---------------------------------------------------------------------
+
+/// Whether `cell` occupies a ball on the 4x4 grid: one 4-connected piece
+/// whose complement, with everything outside the grid, is one 8-connected
+/// piece (no hole). Independent of `cpm_core::simple_point`: a plain flood
+/// fill on a padded 6x6 grid.
+fn is_ball_4x4(digits: &[u8; SITES2], cell: u8) -> bool {
+    const P: usize = GRID2 + 2;
+    let mut inside = [false; P * P];
+    for site in 0..SITES2 {
+        inside[(site / GRID2 + 1) * P + site % GRID2 + 1] = digits[site] == cell;
+    }
+    let count = |want: bool, full: bool| -> usize {
+        let mut seen = [false; P * P];
+        let mut pieces = 0;
+        for start in 0..P * P {
+            if inside[start] != want || seen[start] {
+                continue;
+            }
+            pieces += 1;
+            seen[start] = true;
+            let mut stack = vec![start];
+            while let Some(q) = stack.pop() {
+                let (r, c) = ((q / P) as i32, (q % P) as i32);
+                for dr in -1..=1i32 {
+                    for dc in -1..=1i32 {
+                        if (dr, dc) == (0, 0) || (!full && dr != 0 && dc != 0) {
+                            continue;
+                        }
+                        let (nr, nc) = (r + dr, c + dc);
+                        if !(0..P as i32).contains(&nr) || !(0..P as i32).contains(&nc) {
+                            continue;
+                        }
+                        let n = (nr as usize) * P + nc as usize;
+                        if inside[n] == want && !seen[n] {
+                            seen[n] = true;
+                            stack.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        pieces
+    };
+    count(true, false) == 1 && count(false, true) == 1
+}
+
+fn exact_degeneracy_two_cell_balls(p: &TwoCellParams) -> HashMap<u64, u64> {
+    let neighbours = moore_neighbours_4x4();
+    let mut degeneracy: HashMap<u64, u64> = HashMap::new();
+    for pattern in 0..3u32.pow(SITES2 as u32) {
+        let digits = digits_of(pattern);
+        if is_ball_4x4(&digits, 1) && is_ball_4x4(&digits, 2) {
+            let h = h_two_cell(&digits, &neighbours, p);
+            *degeneracy.entry(h.to_bits()).or_insert(0) += 1;
+        }
+    }
+    degeneracy
+}
+
+/// With connectivity on, both the losing and the gaining cell must keep the
+/// topology of a ball, so a move is allowed exactly when its reverse is.
+/// With `MetropolisHastings` acceptance the chain is then reversible with
+/// respect to `exp(-H)` restricted to states in which both cells are balls.
+/// This checks that claim: every sampled state must be in that set, and the
+/// energy histogram must match the exactly enumerated restricted
+/// degeneracy. Checking only the losing cell, as earlier versions did,
+/// fails this test.
+#[test]
+#[ignore = "slow: 3^16 enumeration + 1M MC samples, run with --release -- --ignored"]
+fn two_cell_with_connectivity_matches_restricted_boltzmann_distribution() {
+    let params = two_cell_params();
+    let degeneracy = exact_degeneracy_two_cell_balls(&params);
+    let neighbours = moore_neighbours_4x4();
+    const BURN_IN: u64 = 1_000_000;
+    const SAMPLES: u64 = 1_000_000;
+    const THIN: u64 = 200 * SITES2 as u64;
+
+    let mut cpm = two_cell_config(3, &params);
+    for _ in 0..BURN_IN {
+        attempt(&mut cpm, true);
+    }
+    let mut empirical: HashMap<u64, u64> = HashMap::new();
+    for _ in 0..SAMPLES {
+        for _ in 0..THIN {
+            attempt(&mut cpm, true);
+        }
+        let mut digits = [0u8; SITES2];
+        for (site, slot) in digits.iter_mut().enumerate() {
+            let flat = cpm.state.lattice.flat_index([site / GRID2, site % GRID2]);
+            *slot = cpm.state.lattice.get(flat) as u8;
+        }
+        assert!(
+            is_ball_4x4(&digits, 1) && is_ball_4x4(&digits, 2),
+            "sampled a state in which a cell is not a ball: {digits:?}"
+        );
+        let h = h_two_cell(&digits, &neighbours, &params);
+        *empirical.entry(h.to_bits()).or_insert(0) += 1;
+    }
+    let total_states = degeneracy.values().sum();
+    eprintln!(
+        "restricted: {total_states} ball states, {} energy bins, {} visited",
+        degeneracy.len(),
+        empirical.len()
+    );
+    let bins = expected_counts(&degeneracy, SAMPLES);
+    let (chi_squared, df) = chi_squared_statistic(&bins, &empirical);
+    eprintln!("chi_squared={chi_squared:.1} df={df}");
+    // 483,720 ball states in 5,791 energy bins. The first run (seed 3)
+    // visited 293 bins with chi-squared 123.3 on 119 degrees of freedom.
+    // Headroom below that, not a target.
+    assert_matches_exact_distribution(&degeneracy, &empirical, total_states, SAMPLES, 200);
+}
+
+#[test]
+fn is_ball_4x4_tells_rings_from_blocks() {
+    let mut d = [0u8; SITES2];
+    for s in [5, 6, 9, 10] {
+        d[s] = 1;
+    }
+    assert!(is_ball_4x4(&d, 1));
+    let mut ring = [0u8; SITES2];
+    for s in [0, 1, 2, 4, 6, 8, 9, 10] {
+        ring[s] = 1;
+    }
+    assert!(!is_ball_4x4(&ring, 1));
+    let mut two = [0u8; SITES2];
+    two[0] = 1;
+    two[15] = 1;
+    assert!(!is_ball_4x4(&two, 1));
+    // Diagonal-only contact is two pieces under face adjacency.
+    let mut diag = [0u8; SITES2];
+    diag[0] = 1;
+    diag[5] = 1;
+    assert!(!is_ball_4x4(&diag, 1));
+}

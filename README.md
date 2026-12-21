@@ -276,7 +276,7 @@ contact_inhibition = cpm.BooleanNetwork(
 solid = {**cpm.PRESETS_2D["solid"], "cycle_mcs": 800}
 tissue = cpm.Tissue(types={"epithelium": solid}, networks={"epithelium": contact_inhibition})
 run = cpm.grow((220, 220), seed=1, tissue=tissue, max_cells=60, max_mcs=8000, tail_mcs=0)
-print(run.mcs, run.final.node("Quiescent").sum())  # 6421 36; without the network, 60 cells by MCS 5166
+print(run.mcs, run.final.node("Quiescent").sum())  # 6871 34; without the network, 60 cells by MCS 5296
 ```
 
 | | Meaning |
@@ -306,7 +306,7 @@ tissue = cpm.Tissue(types={"epithelium": solid}, fields=[oxygen], networks={"epi
 run = cpm.grow((220, 220), seed=1, tissue=tissue, max_cells=60, max_mcs=8000, tail_mcs=0)
 values, spacing = run.final.field("oxygen")
 cells = ~run.final.is_lumen
-print(run.mcs, values.min(), (run.final.growth_scale[cells] > 0).sum())  # 6156 0.4 20
+print(run.mcs, values.min(), (run.final.growth_scale[cells] > 0).sum())  # 6201 0.41 23
 ```
 
 | `Field` argument | Meaning | Default |
@@ -334,7 +334,7 @@ while not run.advance(100):
     if cells.sum() >= 10:
         run.set(now.ids[cells & inner], growth=0.0)
 grown = run.finish()
-print(grown.final.n_cells, grown.mcs)  # 60 5906
+print(grown.final.n_cells, grown.mcs)  # 60 6001
 ```
 
 `run.set(ids, growth=, pump=, contact=, migration=, secretion={field: value})` sets multipliers, and 1 restores the type's value. `run.become(ids, type)` and `run.kill(ids)` act at once. Python never runs inside the Monte Carlo loop, so a change applies from the next MCS. Stepping without changes gives exactly the run of `cpm.grow` with the same seed.
@@ -384,7 +384,7 @@ Two warnings for inference. A final image often cannot say *when* something chan
 
 ### Cell topology
 
-Every cell stays a ball: one piece, with no tunnel through it and no cavity inside it. A Monte Carlo copy needs the site to be a simple point of both the cell that loses it and the cell that gains it (see Connectivity Checks below). Division moves sites to the daughter one simple point at a time, so both daughters are balls. A dying cell's sites go to neighbours only where they stay balls, and the rest to matrix. Thread trimming removes only simple points. Loading a label image (`Morphogenesis::load_labels` in Rust) refuses a cell that is not a ball. Lumens only have to stay in one piece, and the matrix is exempt.
+Every cell stays a ball: one piece, with no tunnel through it and no cavity inside it. A Monte Carlo copy needs the site to be a simple point of both the cell that loses it and the cell that gains it (see Connectivity Checks below). Division cuts the cell along a plane through its centroid, as before, whenever that gives two balls. When it does not, sites move to the daughter one simple point at a time, in order of distance from the plane, until the daughter has the share the plane would have given it. A dying cell's sites go to neighbours only where they stay balls, and the rest to matrix. Thread trimming removes only simple points. Loading a label image (`Morphogenesis::load_labels` in Rust) refuses a cell that is not a ball. Lumens only have to stay in one piece, and the matrix is exempt.
 
 Before this rule was complete, 3D cells gained tunnels freely: at 80 cells, in one seed per preset, between 29 and 80 of the 80 cells in each 3D preset were not balls. 3D results from those versions, the multi-lumen and T-cell runs among them, should be rerun.
 

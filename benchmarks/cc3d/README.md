@@ -77,11 +77,11 @@ From one cell. CC3D runs `run_cc3d_grow.py`, a port of the engine's growth, divi
 
 | | CC3D | CC3D + connectivity | morphogenesis |
 |---|---|---|---|
-| 1 → 256 cells, 96³, wall s | 172–190 | 439 | 18 (wide), 6–7 (26) |
-| 1 → 80-cell cyst, 100³, wall s | 321–382 | 614 | 17–19 |
-| cyst lumen fraction at 80 cells | 0.37–0.39 | 0.44 | 0.36–0.37 |
+| 1 → 256 cells, 96³, wall s | 172–190 | 439 | 17–19 (wide), 6–7 (26) |
+| 1 → 80-cell cyst, 100³, wall s | 321–382 | 614 | 18–19 |
+| cyst lumen fraction at 80 cells | 0.37–0.39 | 0.44 | 0.34–0.37 |
 
-The morphogenesis times exclude the 20 s table build.
+The morphogenesis times exclude the 20 s table build. The morphogenesis columns were rerun after the topology fix. Before it, growth took 18 s and the cyst lumen fraction was 0.36–0.37; the CompuCell3D runs did not need repeating.
 
 ## Where the time goes
 

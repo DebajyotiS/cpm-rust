@@ -59,12 +59,12 @@ cc3d_fast seed 1: 256 cells at MCS 3450 | 190 | 68.1 | 0, 0
 cc3d_fast seed 2: 256 cells at MCS 3300 | 177 | 68.6 | 0, 0
 cc3d_fast seed 3: 256 cells at MCS 3250 | 172 | 88.4 | 0, 0
 cc3d_conn seed 1: 256 cells at MCS 3450 | 439 | 346.7 | 0, 0
-morph_wide seed 1: 263 cells at MCS 3500 | 18 | 21.5 | 0, 0
-morph_wide seed 2: 261 cells at MCS 3450 | 18 | 22.0 | 0, 0
-morph_wide seed 3: 274 cells at MCS 3550 | 18 | 22.1 | 0, 0
-morph_26 seed 1: 283 cells at MCS 3400 | 7 | 7.9 | 0, 0
-morph_26 seed 2: 264 cells at MCS 3400 | 6 | 7.5 | 0, 0
-morph_26 seed 3: 281 cells at MCS 3500 | 6 | 7.6 | 0, 0
+morph_wide seed 1: 258 cells at MCS 3500 | 19 | 20.6 | 0, 0
+morph_wide seed 2: 266 cells at MCS 3300 | 17 | 19.9 | 0, 0
+morph_wide seed 3: 260 cells at MCS 3550 | 18 | 20.3 | 0, 0
+morph_26 seed 1: 261 cells at MCS 3250 | 7 | 8.2 | 0, 0
+morph_26 seed 2: 268 cells at MCS 3400 | 7 | 8.3 | 0, 0
+morph_26 seed 3: 267 cells at MCS 3350 | 6 | 7.4 | 0, 0
 
 BENCHMARK 4: cyst with lumen to 80 cells, 100³
 variant: final cells at MCS | wall s to finish (excl. first 50 MCS) | ms/MCS over the last 500 MCS | lumens, lumen volume
@@ -72,6 +72,6 @@ cc3d_fast seed 1: 80 cells at MCS 5500 | 382 | 113.4 | 1, 30121 | lumen fraction
 cc3d_fast seed 2: 80 cells at MCS 5250 | 323 | 109.4 | 1, 29825 | lumen fraction 0.373
 cc3d_fast seed 3: 80 cells at MCS 4700 | 321 | 107.6 | 1, 32820 | lumen fraction 0.389
 cc3d_conn seed 1: 80 cells at MCS 5450 | 614 | 297.8 | 1, 38510 | lumen fraction 0.439
-morph_wide seed 1: 82 cells at MCS 5700 | 17 | 12.5 | 1, 28323 | lumen fraction 0.361
-morph_wide seed 2: 82 cells at MCS 4900 | 17 | 12.5 | 1, 30535 | lumen fraction 0.370
-morph_wide seed 3: 87 cells at MCS 5550 | 19 | 13.3 | 1, 31501 | lumen fraction 0.368
+morph_wide seed 1: 80 cells at MCS 5400 | 18 | 13.0 | 1, 28336 | lumen fraction 0.355
+morph_wide seed 2: 80 cells at MCS 5250 | 19 | 13.4 | 1, 30573 | lumen fraction 0.367
+morph_wide seed 3: 82 cells at MCS 5600 | 18 | 13.1 | 1, 25662 | lumen fraction 0.342
