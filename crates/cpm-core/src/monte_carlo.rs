@@ -29,11 +29,12 @@ use rand_distr::{Binomial, Distribution};
 ///
 /// `check_connectivity` is a plain parameter, not a `ResolvedConfig` field:
 /// it isn't a real modelling convention, only a test-only escape hatch for
-/// the exact Boltzmann validation, which must run with connectivity checking
-/// disabled — the connectivity constraint is itself asymmetric (the forward
-/// move tests cell A, the reverse tests cell B), which would break the
-/// reversibility that validation depends on. Production code (`run_mcs`)
-/// always passes `true`.
+/// the exact Boltzmann validation, which runs with connectivity checking
+/// disabled so it can enumerate every labelling. With the check on, both
+/// the losing and the gaining cell are tested, so a move is allowed exactly
+/// when its reverse is, and the chain samples `exp(-H)` restricted to states
+/// in which every cell is a ball. Production code (`run_mcs`) always passes
+/// `true`.
 pub fn attempt<const D: usize>(cpm: &mut CPM<D>, check_connectivity: bool) -> bool {
     let dims = cpm.state.lattice.dims();
     let target_coord: [usize; D] = std::array::from_fn(|d| cpm.rng.gen_range(0..dims[d]));
@@ -119,7 +120,8 @@ pub fn attempt_at<const D: usize>(
         )
     };
 
-    let accept = decide_acceptance(cpm, target_flat, losing_id, gaining_id, delta_h);
+    let accept = decide_acceptance(cpm, target_flat, losing_id, gaining_id, delta_h)
+        && (!check_connectivity || gain_preserves_topology(cpm, target_flat, gaining_id));
     if accept {
         #[cfg(not(feature = "fused-energy"))]
         commit_accepted(
@@ -142,6 +144,31 @@ pub fn attempt_at<const D: usize>(
         );
     }
     accept
+}
+
+/// Whether adding the target site to the gaining cell keeps that cell's
+/// topology. The simple-point test is symmetric: a site is simple for a cell
+/// with it exactly when it is simple for the cell without it, and the
+/// neighbourhood pattern is the same in both cases. So this is the losing
+/// cell's test applied to the gaining cell. With both cells checked, a move
+/// is allowed exactly when its reverse is, which keeps the chain reversible
+/// and stops a cell from closing a tunnel or cavity around another cell.
+///
+/// It runs after the acceptance draw so it costs nothing for rejected moves.
+/// That changes no probabilities: the check involves no randomness, and a
+/// move is made only if both pass.
+#[inline]
+fn gain_preserves_topology<const D: usize>(
+    cpm: &CPM<D>,
+    target_flat: usize,
+    gaining_id: CellId,
+) -> bool {
+    preserves_topology(
+        &cpm.state.lattice,
+        target_flat,
+        gaining_id,
+        &cpm.topology_offsets,
+    )
 }
 
 fn decide_acceptance<const D: usize>(
@@ -867,7 +894,8 @@ mod tests {
         let delta_h_conservative = cpm.terms.total_delta(&ctx);
         let delta_h = delta_h_conservative + cpm.terms.act_delta(&ctx);
 
-        let accept = decide_acceptance(cpm, target_flat, losing_id, gaining_id, delta_h);
+        let accept = decide_acceptance(cpm, target_flat, losing_id, gaining_id, delta_h)
+            && (!check_connectivity || gain_preserves_topology(cpm, target_flat, gaining_id));
         if accept {
             commit_accepted(
                 cpm,

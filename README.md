@@ -276,7 +276,7 @@ contact_inhibition = cpm.BooleanNetwork(
 solid = {**cpm.PRESETS_2D["solid"], "cycle_mcs": 800}
 tissue = cpm.Tissue(types={"epithelium": solid}, networks={"epithelium": contact_inhibition})
 run = cpm.grow((220, 220), seed=1, tissue=tissue, max_cells=60, max_mcs=8000, tail_mcs=0)
-print(run.mcs, run.final.node("Quiescent").sum())  # 6546 34; without the network, 60 cells by MCS 4851
+print(run.mcs, run.final.node("Quiescent").sum())  # 6421 36; without the network, 60 cells by MCS 5166
 ```
 
 | | Meaning |
@@ -306,7 +306,7 @@ tissue = cpm.Tissue(types={"epithelium": solid}, fields=[oxygen], networks={"epi
 run = cpm.grow((220, 220), seed=1, tissue=tissue, max_cells=60, max_mcs=8000, tail_mcs=0)
 values, spacing = run.final.field("oxygen")
 cells = ~run.final.is_lumen
-print(run.mcs, values.min(), (run.final.growth_scale[cells] > 0).sum())  # 5811 0.39 16
+print(run.mcs, values.min(), (run.final.growth_scale[cells] > 0).sum())  # 6156 0.4 20
 ```
 
 | `Field` argument | Meaning | Default |
@@ -334,7 +334,7 @@ while not run.advance(100):
     if cells.sum() >= 10:
         run.set(now.ids[cells & inner], growth=0.0)
 grown = run.finish()
-print(grown.final.n_cells, grown.mcs)  # 60 5446
+print(grown.final.n_cells, grown.mcs)  # 60 5906
 ```
 
 `run.set(ids, growth=, pump=, contact=, migration=, secretion={field: value})` sets multipliers, and 1 restores the type's value. `run.become(ids, type)` and `run.kill(ids)` act at once. Python never runs inside the Monte Carlo loop, so a change applies from the next MCS. Stepping without changes gives exactly the run of `cpm.grow` with the same seed.
@@ -382,9 +382,15 @@ print(theta.shape, x.shape)
 
 Two warnings for inference. A final image often cannot say *when* something changed, or tell a weaker pump from a leakier wall; time courses help with both. Also check `x` for missing or infinite values before you train on it.
 
+### Cell topology
+
+Every cell stays a ball: one piece, with no tunnel through it and no cavity inside it. A Monte Carlo copy needs the site to be a simple point of both the cell that loses it and the cell that gains it (see Connectivity Checks below). Division moves sites to the daughter one simple point at a time, so both daughters are balls. A dying cell's sites go to neighbours only where they stay balls, and the rest to matrix. Thread trimming removes only simple points. Loading a label image (`Morphogenesis::load_labels` in Rust) refuses a cell that is not a ball. Lumens only have to stay in one piece, and the matrix is exempt.
+
+Before this rule was complete, 3D cells gained tunnels freely: at 80 cells, in one seed per preset, between 29 and 80 of the 80 cells in each 3D preset were not balls. 3D results from those versions, the multi-lumen and T-cell runs among them, should be rerun.
+
 ### Checked against other engines
 
-With every mechanism off and `wide_stencil=2`, this engine prices copies exactly as `cpm.CPM` and CompuCell3D do, once `J` is multiplied by `Stencil::reference_scale` (1.914 in 3D). From the same label image, two-type sorting then goes the same way in all three. At 256 cells over 5 seeds, the heterotypic contact fraction after 1000 MCS was 0.403 here, 0.404 in `cpm.CPM` and 0.402 in CompuCell3D 4.9. `crates/cpm-core/tests/morphogenesis_vs_cpm.rs` repeats the comparison with `cpm.CPM` on every test run, and `benchmarks/cc3d` the one with CompuCell3D. The default wide stencil sorts noticeably faster than the unweighted one, so the two are not interchangeable.
+With every mechanism off and `wide_stencil=2`, this engine prices copies exactly as `cpm.CPM` and CompuCell3D do, once `J` is multiplied by `Stencil::reference_scale` (1.914 in 3D). From the same label image, two-type sorting then goes the same way in all three. At 256 cells over 5 seeds, the heterotypic contact fraction after 1000 MCS was 0.401 here, 0.403 in `cpm.CPM` and 0.402 in CompuCell3D 4.9. `crates/cpm-core/tests/morphogenesis_vs_cpm.rs` repeats the comparison with `cpm.CPM` on every test run, and `benchmarks/cc3d` the one with CompuCell3D. The default wide stencil sorts noticeably faster than the unweighted one, so the two are not interchangeable.
 
 ### Troubleshooting
 
@@ -398,7 +404,7 @@ With every mechanism off and `wide_stencil=2`, this engine prices copies exactly
 | `Unsettled` | Still swelling or shrinking at the end | Raise `tail_mcs`. Normal during an attack. |
 | `ChangeMissed` | The run ended before a scheduled change took full effect | Raise `tail_mcs`, or change `at` |
 | `CellLost` | A cell was squeezed to almost nothing | Raise `lambda_volume`, or lower the forces on it |
-| `Fragmented` | A cell is in more than one piece | With `seals_lumens`, scraps of a few sites can stay behind in a wall. Otherwise lower the forces on the cell. |
+| `Fragmented` | A cell is in more than one piece | Should not happen: every step keeps each cell a ball. Please report it with the seed. |
 | `Extinct` | No living cell is left | A result, if you simulate killing |
 
 <details>
@@ -577,10 +583,11 @@ For each step attempt:
 1. Select a target site $s$ uniformly at random from the lattice interior.
 2. Select a source site $s'$ uniformly from `copy_neighborhood(s)`.
 3. If $\sigma[s] == \sigma[s']$, return immediately.
-4. If the move breaks simple-point connectivity for the losing cell, reject.
+4. If $s$ is not a simple point of the losing cell, reject.
 5. If the move reduces the losing cell volume below 1, reject.
 6. Calculate $\Delta H$ locally.
 7. Accept if $\Delta H \le 0$; otherwise accept with probability $P(\Delta H)$.
+8. If $s$ is not a simple point of the gaining cell, reject. This test has no randomness, so running it after step 7 changes no probabilities; it only saves work on rejected moves.
 
 Temperature $T$ is fixed at $1$ to remove parameter degeneracy with $J$ and $\lambda$ scales. The Metropolis acceptance probability is:
 
@@ -598,7 +605,11 @@ Where $\text{GM}$ is the geometric mean of per-site activity over the copy neigh
 
 ### Connectivity Checks
 
-Proposed copies are checked against simple-point connectivity for the losing cell using precomputed 2D and 3D lookup tables (Bertrand–Malandain topological numbers). Medium (cell ID `0`) is exempt from this check to allow lumen formation.
+Every cell keeps the topology of a ball: one face-connected piece, with no tunnel through it and no cavity inside it. A copy is allowed only if the target site is a simple point of both the losing and the gaining cell, tested with precomputed 2D and 3D lookup tables (Bertrand–Malandain topological numbers: in 3D the cell's pieces are counted among the 18 non-corner neighbours with face adjacency, the rest among all 26 with full adjacency). Medium (cell ID `0`) is exempt on both sides, so a shell of cells can enclose a lumen.
+
+Testing both cells makes the rule symmetric: a move is allowed exactly when its reverse is. The chain therefore samples $\exp(-H)$ restricted to states in which every cell is a ball, whenever the acceptance rule itself is reversible. Testing only the losing cell, as earlier versions of cpm-rust did, let a cell close a ring or a shell around another body while forbidding the reverse move.
+
+Earlier versions also counted the cell's pieces among all 26 neighbours in 3D. That joins two pieces through a corner site that only touches them along edges, so some moves that cut or closed a tunnel passed as simple. 3D runs from them can contain cells with tunnels; 2D runs were not affected by this part.
 
 </details>
 
@@ -619,7 +630,7 @@ crates/
 │       ├── neighborhood.rs   Stencils (von Neumann, Moore, 18, 26)
 │       ├── energy.rs         VolumeTerm, InterfaceTerm, AdhesionTerm, ActTerm
 │       ├── monte_carlo.rs    Attempt and accept update loops
-│       ├── connectivity.rs   Simple-point topology checks for losing cells
+│       ├── connectivity.rs   Simple-point topology checks for both cells of a move
 │       ├── theta.rs          Canonical parameter vector serialization
 │       ├── morphogenesis/    The growing-tissue engine behind cpm.grow
 │       │   ├── mod.rs          Parameters, energy, moves, biology, run loop
@@ -805,8 +816,11 @@ same type still pay `J[type][type]` along their shared boundary.
   affects how much burn-in is needed, so this default isn't silent about it).
 * Pass `lattice` (a flat cell-id array) and `cell_type_of` for an explicit
   placement instead, for example the seeded-and-grown packing built in
-  `notebooks/3d_organoid_demo.ipynb`. The lattice must already satisfy
-  connectivity under `connectivity_neighborhood`.
+  `notebooks/3d_organoid_demo.ipynb`. Every cell in the lattice must already
+  be a ball: connected under `connectivity_neighborhood`, with no tunnel or
+  cavity. A Voronoi tessellation cut by a sphere can leave tunnels in a few
+  cells; `crates/cpm-core/tests/morphogenesis_vs_cpm.rs` and
+  `benchmarks/cc3d/init.py` show one way to repair them.
 * Pass `warn_on_default_init=False` to silence the warning without supplying
   an explicit placement.
 

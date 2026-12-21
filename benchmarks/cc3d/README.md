@@ -27,7 +27,7 @@ CC3D_PYTHON=$PWD/cc3d-env/bin/python ./cc3d-env/bin/python benchmarks/cc3d/drive
 
 The engine's contact weights are normalised to 3 per unit area, so its `J` values are CC3D's multiplied by `Stencil::reference_scale` (1.914 in 3D). With `wide_stencil = 2` this makes every pair cost exactly `J`.
 
-`init.py` packs N cells of about 500 sites into a ball (Voronoi regions of random seeds, each cut to its largest face-connected piece). `measures.py` computes the energy, the heterotypic contact fraction and fragmentation the same way for every code's final image.
+`init.py` packs N cells of about 500 sites into a ball (Voronoi regions of random seeds, each cut to its largest face-connected piece, then regrown one simple point at a time so that every cell is a ball: digitising Voronoi cells in a sphere leaves tunnels through a few of them, and both cpm-rust engines refuse such a start). `measures.py` computes the energy, the heterotypic contact fraction and fragmentation the same way for every code's final image.
 
 CC3D's `BoundaryWalker` algorithm made no copies at all in 4.9, with or without `BoundaryPixelTracker`; `List` worked but ran 12 times slower than `Fast`. Only `Fast` is used.
 
@@ -38,14 +38,14 @@ CC3D's `BoundaryWalker` algorithm made no copies at all in 4.9, with or without 
 | | heterotypic fraction at 200 MCS | at 1000 MCS | ms/MCS |
 |---|---|---|---|
 | start | 0.513 | | |
-| CC3D | 0.426 ± 0.011 | 0.402 ± 0.012 | 69 |
-| CC3D + `ConnectivityGlobal` | 0.425 ± 0.011 | 0.402 ± 0.011 | 411 |
-| `cpm.CPM` uniform | 0.425 ± 0.011 | 0.404 ± 0.012 | 30 |
-| `cpm.CPM` edge_list | 0.425 ± 0.012 | 0.399 ± 0.009 | 5.7 |
-| morphogenesis, `wide_stencil = 2` | 0.426 ± 0.011 | 0.403 ± 0.011 | 7–13 |
-| morphogenesis, `wide_stencil = 1` | 0.324 ± 0.013 | 0.254 ± 0.016 | 25 |
+| CC3D | 0.427 ± 0.011 | 0.402 ± 0.013 | 69 |
+| CC3D + `ConnectivityGlobal` | 0.424 ± 0.011 | 0.402 ± 0.012 | 411 |
+| `cpm.CPM` uniform | 0.427 ± 0.011 | 0.403 ± 0.013 | 30 |
+| `cpm.CPM` edge_list | 0.425 ± 0.011 | 0.401 ± 0.014 | 5.7 |
+| morphogenesis, `wide_stencil = 2` | 0.427 ± 0.012 | 0.401 ± 0.013 | 7–13 |
+| morphogenesis, `wide_stencil = 1` | 0.325 ± 0.014 | 0.256 ± 0.017 | 25 |
 
-Paired differences from CC3D at 1000 MCS: `cpm.CPM` +0.0013 ± 0.0015, morphogenesis on the reference stencil +0.0006 ± 0.0006 (standard errors over seeds). Energies agree to 0.02%. The wide stencil is a different discretisation and sorts faster; the same `J` does not give the same dynamics on it.
+Paired differences from CC3D at 1000 MCS: `cpm.CPM` uniform +0.0010 ± 0.0019, edge_list −0.0012 ± 0.0017, morphogenesis on the reference stencil −0.0015 ± 0.0024 (standard errors over seeds). Energies agree to 0.2%. These fractions are from the run after the topology fix, in which both cpm-rust engines also check the gaining cell; the ms/MCS column is from the earlier run on an otherwise idle machine, since the later one shared the CPU. The fix left the cost per attempt unchanged within noise. The wide stencil is a different discretisation and sorts faster; the same `J` does not give the same dynamics on it.
 
 ## Cost per MCS (plan `blob`)
 

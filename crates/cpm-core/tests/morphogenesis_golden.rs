@@ -1,11 +1,13 @@
 //! Golden trajectories of the morphogenesis engine.
 //!
 //! Each case runs a fixed seed and hashes the final state: labels, every
-//! living body's volume and type, the MCS and the attempt count. The expected
-//! digests were recorded before networks, fields and per-cell overrides were
-//! added. A model that uses none of those must still give these exact
-//! trajectories, so new mechanisms cost nothing when switched off and change
-//! nothing about existing results.
+//! living body's volume and type, the MCS and the attempt count. The digests
+//! were first recorded before networks, fields and per-cell overrides were
+//! added, and those additions left them unchanged: a model that uses none of
+//! them gives the same trajectory. They were re-recorded once since, for the
+//! topology fix (cells keep the topology of a ball on both sides of every
+//! move, in division, death and thread trimming), which changes the
+//! dynamics on purpose.
 //!
 //! If a deliberate change to existing dynamics breaks a digest, re-record it
 //! with `GOLDEN_PRINT=1 cargo test --release --test morphogenesis_golden -- --nocapture`
@@ -63,7 +65,7 @@ fn cyst_2d() {
     let o = Morphogenesis::<2>::new([160, 160], 11, TissueModel::single(p))
         .unwrap()
         .run(limits(9000, 16, 800));
-    check("cyst_2d", digest(&o), "d7f9330ee2a4da11");
+    check("cyst_2d", digest(&o), "0d15e3833917ba82");
 }
 
 #[test]
@@ -80,7 +82,7 @@ fn cyst_3d() {
     let o = Morphogenesis::<3>::new([64, 64, 64], 7, TissueModel::single(p))
         .unwrap()
         .run(limits(5000, 10, 300));
-    check("cyst_3d", digest(&o), "d9d47c66145fc655");
+    check("cyst_3d", digest(&o), "09be34f5867c27a1");
 }
 
 #[test]
@@ -126,7 +128,7 @@ fn attack_2d() {
     let o = Morphogenesis::<2>::new([200, 200], 5, m)
         .unwrap()
         .run(limits(9000, 12, 2000));
-    check("attack_2d", digest(&o), "92a1687439cf3647");
+    check("attack_2d", digest(&o), "3a98102f133dffee");
 }
 
 #[test]
@@ -149,5 +151,5 @@ fn several_founders_fate_2d() {
     let o = Morphogenesis::<2>::new([240, 240], 3, m)
         .unwrap()
         .run(limits(9000, 20, 500));
-    check("several_founders_fate_2d", digest(&o), "cc982ac15a11a051");
+    check("several_founders_fate_2d", digest(&o), "1583fcfdc4ec49e3");
 }

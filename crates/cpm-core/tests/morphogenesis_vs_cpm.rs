@@ -11,6 +11,7 @@
 
 use cpm_core::cell::CellType;
 use cpm_core::config::{InitializationSpec, ProposalMode, UserConfig};
+use cpm_core::connectivity::is_simple;
 use cpm_core::initialization::initialize;
 use cpm_core::lattice::Boundary;
 use cpm_core::model::CPM;
@@ -18,6 +19,7 @@ use cpm_core::monte_carlo::run_mcs;
 use cpm_core::morphogenesis::{Morphogenesis, Params, Stencil, TissueModel};
 use cpm_core::neighborhood::NeighborhoodKind;
 use cpm_core::rng::rng_from_seed;
+use cpm_core::simple_point::canonical_offsets_3d;
 use rand::Rng as _;
 
 const L: usize = 52;
@@ -96,8 +98,55 @@ fn packed_ball(seed: u64) -> (Vec<u32>, Vec<usize>) {
             labels[q] = 0;
         }
     }
+    make_balls(&mut labels, &seeds, c);
     let types = (0..N).map(|_| rng.gen_range(0..2)).collect();
     (labels, types)
+}
+
+/// Digitising a Voronoi cell inside a sphere can leave a tunnel through it.
+/// Both engines keep each cell's topology, so they refuse such a start.
+/// Regrow every cell inside its own region from the site nearest its seed,
+/// adding a site only when it is simple for the growing cell. Sites that
+/// cannot be added become medium (a handful per start).
+fn make_balls(labels: &mut [u32], seeds: &[[f64; 3]], c: f64) {
+    let offsets = canonical_offsets_3d();
+    let at = |q: usize, o: [i32; 3]| {
+        let (x, y, z) = ((q / (L * L)) as i32, (q / L % L) as i32, (q % L) as i32);
+        (((x + o[0]) as usize) * L + (y + o[1]) as usize) * L + (z + o[2]) as usize
+    };
+    for (i, s) in seeds.iter().enumerate() {
+        let id = i as u32 + 1;
+        let region: Vec<usize> = (0..labels.len()).filter(|&q| labels[q] == id).collect();
+        let Some(&start) = region.iter().min_by(|&&a, &&b| {
+            let d = |q: usize| {
+                let p = [(q / (L * L)) as f64, (q / L % L) as f64, (q % L) as f64];
+                (0..3).map(|k| (p[k] - c - s[k]).powi(2)).sum::<f64>()
+            };
+            d(a).total_cmp(&d(b))
+        }) else {
+            continue;
+        };
+        region.iter().for_each(|&q| labels[q] = 0);
+        labels[start] = id;
+        loop {
+            let mut grew = false;
+            for &q in &region {
+                if labels[q] == id {
+                    continue;
+                }
+                let pattern = offsets.iter().enumerate().fold(0u32, |m, (k, &o)| {
+                    m | (u32::from(labels[at(q, o)] == id) << k)
+                });
+                if pattern != 0 && is_simple::<3>(pattern) {
+                    labels[q] = id;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
 }
 
 /// Share of cell-cell contact (18 neighbours) between unlike types.
