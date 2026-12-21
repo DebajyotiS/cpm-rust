@@ -330,6 +330,13 @@ impl Scales {
         }
         self.secretion[field] *= k;
     }
+
+    fn set_secretion(&mut self, field: usize, value: f64) {
+        if self.secretion.len() <= field {
+            self.secretion.resize(field + 1, 1.0);
+        }
+        self.secretion[field] = value;
+    }
 }
 
 /// One labelled object. Cells and lumens share an id space; id 0 is matrix.
@@ -1035,7 +1042,30 @@ impl<const D: usize> Morphogenesis<D> {
     }
 
     fn delta(&self, q: usize, x: &[f64; D], a: usize, b: usize) -> (f64, f64, f64) {
+        // Decided once per attempt, so the usual case prices contacts with no
+        // per-neighbour test.
+        if self.contact_scaled {
+            self.delta_with::<true>(q, x, a, b)
+        } else {
+            self.delta_with::<false>(q, x, a, b)
+        }
+    }
+
+    fn delta_with<const SCALED: bool>(
+        &self,
+        q: usize,
+        x: &[f64; D],
+        a: usize,
+        b: usize,
+    ) -> (f64, f64, f64) {
         let shared = self.model.shared();
+        let price = |c: usize, n: usize, y: &[f64; D]| {
+            if SCALED {
+                self.contact(c, x, n, y)
+            } else {
+                self.contact_unscaled(c, x, n, y)
+            }
+        };
         let (mut e, mut da, mut db) = (0.0, 0.0, 0.0);
         for &(o, off, w) in &self.stencil {
             let n = self.sites[Self::step(q, off)] as usize;
@@ -1044,13 +1074,13 @@ impl<const D: usize> Morphogenesis<D> {
                 da += w;
             } else {
                 da -= w;
-                e -= w * self.contact(a, x, n, &y);
+                e -= w * price(a, n, &y);
             }
             if n == b {
                 db -= w;
             } else {
                 db += w;
-                e += w * self.contact(b, x, n, &y);
+                e += w * price(b, n, &y);
             }
         }
         for (id, dv, di) in [(a, -1.0, da), (b, 1.0, db)] {
@@ -2367,10 +2397,7 @@ impl<const D: usize> Morphogenesis<D> {
                 ("pump", _) => s.pump = value,
                 ("contact", _) => s.contact = value,
                 ("migration", _) => s.migration = value,
-                (_, Some(Ok(f))) => {
-                    let k = value / s.secretion(*f);
-                    s.times_secretion(*f, k);
-                }
+                (_, Some(Ok(f))) => s.set_secretion(*f, value),
                 _ => return Err(format!("unknown multiplier {name:?}")),
             }
         }
@@ -3435,6 +3462,25 @@ mod tests {
         sim.set_scale(1, "contact", 1.0).unwrap();
         sim.set_scale(2, "contact", 1.0).unwrap();
         assert!(!sim.contact_scaled);
+    }
+
+    #[test]
+    fn multipliers_can_go_to_zero_and_back() {
+        let mut sim = Morphogenesis::<2>::new([60, 60], 1, TissueModel::default()).unwrap();
+        for name in ["growth", "pump", "contact", "migration", "secretion:2"] {
+            sim.set_scale(1, name, 0.0).unwrap();
+            sim.set_scale(1, name, 0.7).unwrap();
+        }
+        let s = &sim.bodies[1].scale;
+        assert_eq!(
+            (s.growth, s.pump, s.contact, s.migration),
+            (0.7, 0.7, 0.7, 0.7)
+        );
+        assert_eq!(s.secretion, [1.0, 1.0, 0.7]);
+        assert_eq!(sim.bodies[1].base, sim.bodies[1].scale);
+        assert!(sim.set_scale(1, "speed", 1.0).is_err());
+        assert!(sim.set_scale(1, "growth", f64::NAN).is_err());
+        assert!(sim.set_scale(9, "growth", 1.0).is_err());
     }
 
     #[test]
