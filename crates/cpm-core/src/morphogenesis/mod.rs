@@ -1903,11 +1903,15 @@ impl<const D: usize> Morphogenesis<D> {
         }
     }
 
-    /// Move the sites on the far side of the cleavage plane from `id` to the
-    /// empty `child`, one simple point at a time, so both daughters stay
-    /// balls. The child starts at the site farthest from the plane and grows
-    /// towards it. A site that cannot move yet is retried on the next pass;
-    /// the few that never can stay with the mother.
+    /// Split `id` along the cleavage plane through its centroid, normal to
+    /// `axis`, giving the far side to the empty `child`. Both daughters must
+    /// be balls. The plain cut almost always gives two balls, and then it
+    /// is used as it is. Otherwise sites move to the child one at a time,
+    /// in order of distance along `axis`, each only if it is a simple point
+    /// of both daughters, until the child has as many sites as the cut
+    /// would have given it. Sites may then come from the near side of the
+    /// plane: in a thin, curved cell, moving only far-side sites stalls
+    /// several percent short.
     fn split(
         &mut self,
         id: usize,
@@ -1920,29 +1924,44 @@ impl<const D: usize> Morphogenesis<D> {
             let x = sim.coord(q);
             (0..D).map(|d| (x[d] - centre[d]) * axis[d]).sum::<f64>()
         };
-        let mut far: Vec<(f64, usize)> = sites
-            .iter()
-            .map(|&q| (along(self, q), q))
-            .filter(|&(s, _)| s > 0.0)
-            .collect();
-        far.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut far: Vec<usize> = far.into_iter().map(|(_, q)| q).collect();
-        let mut started = false;
-        loop {
-            let before = far.len();
-            far.retain(|&q| {
-                // The first site needs no neighbour in the child.
-                let joins = !started || self.may_gain(q, child);
-                if joins && self.may_lose(q) {
-                    self.put(q, child);
-                    started = true;
-                    false
-                } else {
-                    true
+        let mut order: Vec<(f64, usize)> = sites.iter().map(|&q| (along(self, q), q)).collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let target = order.iter().filter(|&&(s, _)| s > 0.0).count();
+        let (far, near): (Vec<usize>, Vec<usize>) = (
+            order[..target].iter().map(|&(_, q)| q).collect(),
+            order[target..].iter().map(|&(_, q)| q).collect(),
+        );
+        let ball = |sim: &Self, part: &[usize]| {
+            !part.is_empty()
+                && crate::connectivity::is_ball(part, &sim.shell, Self::step, |p| sim.simple(p))
+        };
+        if ball(self, &far) && ball(self, &near) {
+            for &q in &far {
+                self.put(q, child);
+            }
+        } else {
+            // A first site can leave the child nowhere to grow, for example
+            // on a sheet one site thick. Try a few first sites in order and
+            // keep the best.
+            let order: Vec<usize> = order.into_iter().map(|(_, q)| q).collect();
+            let mut best = (0, None);
+            let mut tried = 0;
+            for &seed in &order {
+                if best.0 == target || tried == 8 {
+                    break;
                 }
-            });
-            if far.len() == before {
-                break;
+                let Some(moved) = self.grow_child(id, child, sites, seed, &order, target) else {
+                    continue;
+                };
+                tried += 1;
+                if moved > best.0 {
+                    best = (moved, Some(seed));
+                }
+            }
+            if let Some(seed) = best.1 {
+                if best.0 != target {
+                    self.grow_child(id, child, sites, seed, &order, target);
+                }
             }
         }
         for me in [id, child] {
@@ -1950,6 +1969,48 @@ impl<const D: usize> Morphogenesis<D> {
                 self.bodies[me].anchor = q;
             }
         }
+    }
+
+    /// Give `child` back to `id`, then move `seed` and as many further sites
+    /// as possible to `child`, in `order`, each a simple point of both,
+    /// stopping at `target`. Returns how many sites moved, or `None` if
+    /// `seed` is not a simple point of the whole cell.
+    fn grow_child(
+        &mut self,
+        id: usize,
+        child: usize,
+        sites: &[usize],
+        seed: usize,
+        order: &[usize],
+        target: usize,
+    ) -> Option<usize> {
+        for &q in sites {
+            if self.sites[q] as usize == child {
+                self.put(q, id);
+            }
+        }
+        if !self.may_lose(seed) {
+            return None;
+        }
+        self.put(seed, child);
+        let mut moved = 1;
+        let mut todo: Vec<usize> = order.iter().copied().filter(|&q| q != seed).collect();
+        while moved < target {
+            let before = moved;
+            todo.retain(|&q| {
+                if moved < target && self.may_gain(q, child) && self.may_lose(q) {
+                    self.put(q, child);
+                    moved += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if moved == before {
+                break;
+            }
+        }
+        Some(moved)
     }
 
     /// Water follows ions until the pressure matches the osmotic drive.
@@ -3582,6 +3643,88 @@ mod tests {
         };
         let (pulled, idle) = (distance(20.0), distance(0.0));
         assert!(pulled < 25.0 && idle > 35.0, "{pulled} vs {idle}");
+    }
+
+    /// Split one loaded cell with a given axis and report
+    /// (target, daughter volume, both balls).
+    fn split_shape(keep: impl Fn(i64, i64, i64) -> bool, axis: [f64; 3]) -> (usize, f64, bool) {
+        let n = 40usize;
+        let mut sim =
+            Morphogenesis::<3>::new([n; 3], 1, TissueModel::single(Params::default())).unwrap();
+        let mut labels = vec![0u32; n * n * n];
+        for x in 0..n {
+            for y in 0..n {
+                for z in 0..n {
+                    if keep(x as i64 - 20, y as i64 - 20, z as i64 - 20) {
+                        labels[(x * n + y) * n + z] = 1;
+                    }
+                }
+            }
+        }
+        sim.load_labels(&labels, &[0]).unwrap();
+        let sites = sim.flood(sim.bodies[1].anchor, 1);
+        let centre = sim.bodies[1].centroid();
+        let target = sites
+            .iter()
+            .filter(|&&q| {
+                let x = sim.coord(q);
+                (0..3).map(|d| (x[d] - centre[d]) * axis[d]).sum::<f64>() > 0.0
+            })
+            .count();
+        let child = sim.bodies.len();
+        sim.bodies.push(Body::new(Kind::Cell));
+        sim.n_cells += 1;
+        sim.split(1, child, &sites, &centre, &axis);
+        let ball = |id: usize| {
+            let part: Vec<usize> = sites
+                .iter()
+                .copied()
+                .filter(|&q| sim.sites[q] as usize == id)
+                .collect();
+            crate::connectivity::is_ball(&part, &sim.shell, Morphogenesis::<3>::step, |p| {
+                sim.simple(p)
+            })
+        };
+        (target, sim.bodies[child].volume, ball(1) && ball(child))
+    }
+
+    /// Both daughters are balls and the daughter gets the share the
+    /// cleavage plane gives it, also when the plain cut would leave a
+    /// daughter in pieces (the horseshoe, cut across its arch).
+    #[test]
+    fn division_is_balanced_and_keeps_both_daughters_balls() {
+        // A thin, curved plate, cut within the sheet.
+        let plate = |x: i64, y: i64, z: i64| {
+            let r = 15.0;
+            let d = ((x * x + y * y) as f64 + (z as f64 + r).powi(2)).sqrt();
+            (d - r).abs() < 1.6 && ((x * x + y * y) as f64).sqrt() < 8.0
+        };
+        let (target, got, balls) = split_shape(plate, [0.6, 0.8, 0.0]);
+        assert!(balls);
+        assert_eq!(got as usize, target);
+        // A horseshoe: the near side of a cut across the arch is two legs.
+        let shoe = |x: i64, y: i64, z: i64| {
+            let r2 = x * x + y * y;
+            (36..=81).contains(&r2) && y >= -3 && (0..3).contains(&z)
+        };
+        let (target, got, balls) = split_shape(shoe, [0.0, 1.0, 0.0]);
+        assert!(balls);
+        assert_eq!(got as usize, target);
+        // A flat horseshoe one site thick, with a bump on the top of the
+        // arch. The bump is the farthest site, but the only site it touches
+        // lies inside a one-site sheet and cannot leave it, so a child
+        // started there stays at one site; later first sites do better.
+        // The full share is out of reach here for any order of single-site
+        // moves: the bump can join the child only after the site below it,
+        // and that site can leave the mother only after the bump. The best
+        // order reaches 28 of 51 sites.
+        let flat = |x: i64, y: i64, z: i64| {
+            let r2 = x * x + y * y;
+            ((36..=81).contains(&r2) && y >= -3 && z == 0) || (x, y, z) == (0, 8, 1)
+        };
+        let (target, got, balls) = split_shape(flat, [0.0, 0.95, 0.31]);
+        assert!(balls);
+        assert!(got as usize * 2 >= target, "{got} of {target}");
     }
 
     #[test]
