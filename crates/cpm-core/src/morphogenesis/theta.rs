@@ -2,14 +2,19 @@
 //!
 //! In order: shared couplings; each per-type parameter for every type;
 //! `J[a][b]` for `a <= b`; `fate[m][d]` for `m != d`; then, for every entry of
-//! the schedule, its value, time and ramp (a switch has only its time). Sampler settings, target
+//! the schedule, its value, time and ramp (a switch has only its time); then,
+//! for every field, its diffusion, decay and boundary value and each type's
+//! secretion, uptake and chemotaxis; then, for every network, its time scale,
+//! parameters, input thresholds or scales, and output multipliers (`die` and
+//! `become` outputs have none). Sampler settings, target
 //! volumes, nuclei and the founders are setup, not unknowns, and never appear.
 
+use super::network::{self, Network};
 use super::schedule::{Change, Target};
 use super::TissueModel;
 
 /// Bumped whenever order, inclusion or encoding changes.
-pub const THETA_VERSION: u32 = 2;
+pub const THETA_VERSION: u32 = 3;
 
 const SHARED_THETA: &[&str] = &[
     "lambda_lumen",
@@ -82,6 +87,65 @@ fn parts(c: &Change) -> &'static [&'static str] {
     }
 }
 
+/// The inferable numbers of a network, by name and in a fixed order.
+fn network_slots(w: &Network) -> Vec<String> {
+    let mut out = vec!["time_per_mcs".to_string()];
+    match &w.kind {
+        network::Kind::Boolean(b) => out.extend(b.var_names.iter().map(|v| format!("${v}"))),
+        network::Kind::Ode(o) => out.extend(o.param_names.iter().cloned()),
+    }
+    for (i, input) in w.inputs.iter().enumerate() {
+        out.push(match input.sink {
+            network::Sink::Node { .. } => format!("input[{i}].threshold"),
+            network::Sink::Var { .. } => format!("input[{i}].scale"),
+        });
+    }
+    for (i, o) in w.outputs.iter().enumerate() {
+        if !matches!(o.target, network::Target::Die | network::Target::Become(_)) {
+            out.push(format!("output[{i}].on"));
+            out.push(format!("output[{i}].off"));
+        }
+    }
+    out
+}
+
+fn network_values(w: &Network) -> Vec<f64> {
+    let mut out = vec![w.time_per_mcs];
+    out.extend_from_slice(w.vars());
+    for input in &w.inputs {
+        out.push(match input.sink {
+            network::Sink::Node { threshold, .. } => threshold,
+            network::Sink::Var { scale, .. } => scale,
+        });
+    }
+    for o in &w.outputs {
+        if !matches!(o.target, network::Target::Die | network::Target::Become(_)) {
+            out.extend([o.on, o.off]);
+        }
+    }
+    out
+}
+
+fn set_network(w: &mut Network, take: &mut impl FnMut() -> f64) {
+    w.time_per_mcs = take();
+    match &mut w.kind {
+        network::Kind::Boolean(b) => b.vars.iter_mut().for_each(|v| *v = take()),
+        network::Kind::Ode(o) => o.params.iter_mut().for_each(|v| *v = take()),
+    }
+    for input in &mut w.inputs {
+        match &mut input.sink {
+            network::Sink::Node { threshold, .. } => *threshold = take(),
+            network::Sink::Var { scale, .. } => *scale = take(),
+        }
+    }
+    for o in &mut w.outputs {
+        if !matches!(o.target, network::Target::Die | network::Target::Become(_)) {
+            o.on = take();
+            o.off = take();
+        }
+    }
+}
+
 pub fn names(model: &TissueModel) -> Vec<String> {
     let label = &model.names;
     let n = label.len();
@@ -99,6 +163,21 @@ pub fn names(model: &TissueModel) -> Vec<String> {
         };
         let part = |p: &str| format!("schedule[{i}].{what}.{p}");
         out.extend(parts(c).iter().map(|p| part(p)));
+    }
+    for f in &model.fields {
+        for p in ["diffusion", "decay", "boundary"] {
+            out.push(format!("field[{}].{p}", f.name));
+        }
+        for p in ["secretion", "uptake", "chemotaxis"] {
+            out.extend(label.iter().map(|t| format!("field[{}].{p}[{t}]", f.name)));
+        }
+    }
+    for w in &model.networks {
+        out.extend(
+            network_slots(w)
+                .iter()
+                .map(|s| format!("network[{}].{s}", w.name)),
+        );
     }
     out
 }
@@ -118,6 +197,13 @@ pub fn extract(model: &TissueModel) -> Vec<f64> {
             "at" => c.at,
             _ => c.ramp,
         }));
+    }
+    for f in &model.fields {
+        out.extend([f.diffusion, f.decay, f.boundary]);
+        out.extend(f.secretion.iter().chain(&f.uptake).chain(&f.chemotaxis));
+    }
+    for w in &model.networks {
+        out.extend(network_values(w));
     }
     out
 }
@@ -162,6 +248,20 @@ pub fn inject(model: &TissueModel, theta: &[f64]) -> Result<TissueModel, String>
                 _ => c.ramp = take(),
             }
         }
+    }
+    for f in &mut out.fields {
+        (f.diffusion, f.decay, f.boundary) = (take(), take(), take());
+        for v in f
+            .secretion
+            .iter_mut()
+            .chain(f.uptake.iter_mut())
+            .chain(f.chemotaxis.iter_mut())
+        {
+            *v = take();
+        }
+    }
+    for w in &mut out.networks {
+        set_network(w, &mut take);
     }
     out.validate()?;
     Ok(out)
@@ -250,8 +350,132 @@ mod tests {
         let digest = blake3::hash(names(&m).join(",").as_bytes()).to_hex()[..12].to_string();
         assert_eq!(
             (THETA_VERSION, names(&m).len(), digest.as_str()),
-            (2, 91, "1e07440618ed")
+            // Version 3 added fields and networks; a model with neither keeps
+            // the version 2 layout.
+            (3, 91, "1e07440618ed")
         );
+    }
+
+    fn with_biology() -> TissueModel {
+        use super::super::field::Field;
+        use super::super::network::*;
+        let mut m = two();
+        m.fields.push(Field {
+            name: "wnt".into(),
+            diffusion: 2.0,
+            decay: 0.01,
+            boundary: 0.0,
+            coarse: 4,
+            margin: 3,
+            tolerance: 1e-4,
+            max_sweeps: 50,
+            secretion: vec![0.5, 0.0],
+            uptake: vec![0.0, 0.1],
+            chemotaxis: vec![0.0, 3.0],
+            half: 0.1,
+        });
+        let b = BoolNet::parse(
+            "Node A { rate_up = $k; } Node B { }",
+            "$k = 2; A.istate = 0;",
+        )
+        .unwrap();
+        m.attach(
+            Network {
+                name: "fate".into(),
+                kind: Kind::Boolean(b),
+                time_per_mcs: 0.01,
+                inputs: vec![Input {
+                    observable: Observable::Field(0),
+                    sink: Sink::Node {
+                        index: 1,
+                        threshold: 0.3,
+                    },
+                }],
+                outputs: vec![
+                    Output {
+                        source: 0,
+                        threshold: 0.0,
+                        target: Target::Growth,
+                        on: 0.0,
+                        off: 1.0,
+                    },
+                    Output {
+                        source: 1,
+                        threshold: 0.0,
+                        target: Target::Become(1),
+                        on: 1.0,
+                        off: 1.0,
+                    },
+                ],
+            },
+            &[0],
+        );
+        let o = OdeNet::new(
+            &[("x".into(), 0.0, "k - d * x".into())],
+            &[("k".into(), 1.0), ("d".into(), 0.5)],
+            0.1,
+        )
+        .unwrap();
+        m.attach(
+            Network {
+                name: "timer".into(),
+                kind: Kind::Ode(o),
+                time_per_mcs: 0.02,
+                inputs: vec![Input {
+                    observable: Observable::Damage,
+                    sink: Sink::Var {
+                        index: 0,
+                        scale: 2.0,
+                    },
+                }],
+                outputs: vec![],
+            },
+            &[1],
+        );
+        m
+    }
+
+    #[test]
+    fn fields_and_networks_extend_the_layout() {
+        let (plain, full) = (names(&two()), names(&with_biology()));
+        assert_eq!(full[..plain.len()], plain);
+        assert_eq!(
+            full[plain.len()..],
+            [
+                "field[wnt].diffusion",
+                "field[wnt].decay",
+                "field[wnt].boundary",
+                "field[wnt].secretion[a]",
+                "field[wnt].secretion[b]",
+                "field[wnt].uptake[a]",
+                "field[wnt].uptake[b]",
+                "field[wnt].chemotaxis[a]",
+                "field[wnt].chemotaxis[b]",
+                "network[fate].time_per_mcs",
+                "network[fate].$k",
+                "network[fate].input[0].threshold",
+                "network[fate].output[0].on",
+                "network[fate].output[0].off",
+                "network[timer].time_per_mcs",
+                "network[timer].k",
+                "network[timer].d",
+                "network[timer].input[0].scale",
+            ]
+        );
+        let m = with_biology();
+        let base = extract(&m);
+        assert_eq!(base.len(), full.len());
+        for (i, name) in full.iter().enumerate().skip(plain.len()) {
+            let mut t = base.clone();
+            t[i] += 0.05;
+            let back = extract(&inject(&m, &t).unwrap_or_else(|e| panic!("{name}: {e}")));
+            assert!((back[i] - t[i]).abs() < 1e-12, "{name}");
+            assert_eq!(
+                back.iter().zip(&base).filter(|(x, y)| x != y).count(),
+                1,
+                "{name}"
+            );
+        }
     }
 
     #[test]
