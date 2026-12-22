@@ -105,19 +105,38 @@ params! {
 
     j_cell_cell = 1.6;
     j_cell_cell_mature = 1.6;
-    /// Basal face against the matrix.
+    /// Basal face against the matrix. While `basal_cos <= -1`, every face
+    /// outside the apical cone counts as basal.
     j_cell_matrix = 1.2;
     j_cell_matrix_mature = 1.2;
+    /// Lateral face against the matrix. Used only when `basal_cos > -1`.
+    j_lateral_matrix = 1.2;
     /// Apical face against the matrix.
     j_apical_matrix = 4.0;
     /// Apical face against a lumen: apical tension.
     j_apical_lumen = 1.1;
     j_apical_lumen_mature = 1.1;
-    /// Any other face against a lumen.
+    /// Basal face against a lumen. While `basal_cos <= -1`, every face
+    /// outside the apical cone counts as basal.
     j_basolateral_lumen = 4.0;
+    /// Lateral face against a lumen. Used only when `basal_cos > -1`.
+    j_lateral_lumen = 4.0;
     j_lumen_matrix = 20.0;
     /// Cosine of the apical cone's half-angle. `<= -1` makes `J` blind to polarity.
     apical_cos = 0.35;
+    /// Cosine of the basal cone's half-angle, around the opposite of the
+    /// polarity. Faces in neither cone are lateral. `<= -1` (the default)
+    /// makes every face outside the apical cone basal: no lateral class.
+    basal_cos = -1.0;
+    /// Added to the cell-cell `J` where an apical face meets an apical face
+    /// of another cell; the four below likewise. Lateral against lateral is
+    /// the base and gets no offset. Shared by all types. All zero (the
+    /// default) leaves cell-cell contact blind to the faces involved.
+    j_apical_apical = 0.0;
+    j_apical_lateral = 0.0;
+    j_apical_basal = 0.0;
+    j_lateral_basal = 0.0;
+    j_basal_basal = 0.0;
 
     lambda_lumen = 0.02;
     /// Osmotic drive: the pressure at which inflow stops.
@@ -477,6 +496,12 @@ pub struct Snapshot<const D: usize> {
     pub shape: [usize; D],
     pub labels: Vec<u32>,
     pub nuclei: Vec<u8>,
+    /// Each cell site's domain, by the rule the contact energies use: 1
+    /// apical, 2 lateral, 3 basal; 0 for lumen and matrix. A cell blind to
+    /// polarity (`apical_cos <= -1`) is lateral throughout. While
+    /// `basal_cos <= -1` there is no lateral class and everything outside
+    /// the apical cone is basal.
+    pub domains: Vec<u8>,
     /// `(id, body)` for everything alive.
     pub bodies: Vec<(u32, Body<D>)>,
     /// Each field on its coarse grid: node `i` along an axis sits at lattice
@@ -560,6 +585,12 @@ pub struct Morphogenesis<const D: usize> {
     contact_scaled: bool,
     /// Whether a network reads contacts with cell types.
     reads_contacts: bool,
+    /// Cell-cell offsets by face class (apical, lateral, basal), when any
+    /// differs from 0.
+    domains: Option<[[f64; 3]; 3]>,
+    /// Test only: the centres that face classes are measured from.
+    #[cfg(test)]
+    frozen_centres: Option<Vec<[f64; D]>>,
 }
 
 fn norm<const D: usize>(v: &[f64; D]) -> f64 {
@@ -717,7 +748,11 @@ impl<const D: usize> Morphogenesis<D> {
             grids: Vec::new(),
             contact_scaled: false,
             reads_contacts: false,
+            domains: None,
+            #[cfg(test)]
+            frozen_centres: None,
         };
+        sim.refresh_domains();
         sim.grids = sim
             .model
             .fields
@@ -926,24 +961,106 @@ impl<const D: usize> Morphogenesis<D> {
 
     // ---- energies -------------------------------------------------------
 
+    /// Where face classes are measured from: the cell's centroid.
+    #[inline]
+    fn centre(&self, id: usize) -> [f64; D] {
+        #[cfg(test)]
+        if let Some(c) = &self.frozen_centres {
+            return c[id];
+        }
+        let b = &self.bodies[id];
+        std::array::from_fn(|d| b.sum[d] / b.volume)
+    }
+
+    /// (position . polarity, |position|^2, |polarity|^2), with the position
+    /// taken from the cell's centre.
+    #[inline]
+    fn axis_terms(&self, id: usize, x: &[f64; D]) -> (f64, f64, f64) {
+        let (b, c) = (&self.bodies[id], self.centre(id));
+        let (mut dot, mut rr, mut pp) = (0.0, 0.0, 0.0);
+        for d in 0..D {
+            let r = x[d] - c[d];
+            dot += r * b.polarity[d];
+            rr += r * r;
+            pp += b.polarity[d] * b.polarity[d];
+        }
+        (dot, rr, pp)
+    }
+
     fn is_apical(&self, id: usize, x: &[f64; D]) -> bool {
         let c = self.p(id).apical_cos;
         if c <= -1.0 {
             return true;
         }
-        let b = &self.bodies[id];
-        let (mut dot, mut rr, mut pp) = (0.0, 0.0, 0.0);
-        for d in 0..D {
-            let r = x[d] - b.sum[d] / b.volume;
-            dot += r * b.polarity[d];
-            rr += r * r;
-            pp += b.polarity[d] * b.polarity[d];
-        }
+        let (dot, rr, pp) = self.axis_terms(id, x);
         dot > 0.0 && pp > 0.04 && dot * dot > c * c * rr * pp
     }
 
+    /// For a face outside the apical cone: whether it is lateral, i.e. also
+    /// outside the basal cone. Never while `basal_cos <= -1`. A cell with no
+    /// clear polarity has no basal cone, so all its non-apical faces are
+    /// lateral.
+    fn is_lateral(&self, id: usize, x: &[f64; D]) -> bool {
+        let c = self.p(id).basal_cos;
+        if c <= -1.0 {
+            return false;
+        }
+        let (dot, rr, pp) = self.axis_terms(id, x);
+        !(dot < 0.0 && pp > 0.04 && dot * dot > c * c * rr * pp)
+    }
+
+    /// Face class for cell-cell contact: 0 apical, 1 lateral, 2 basal. A cell
+    /// blind to polarity (`apical_cos <= -1`) counts as lateral throughout.
+    /// Same answers as `is_apical` and `is_lateral`, in one pass.
+    fn face_class(&self, id: usize, x: &[f64; D]) -> usize {
+        let p = self.p(id);
+        if p.apical_cos <= -1.0 {
+            return 1;
+        }
+        let (dot, rr, pp) = self.axis_terms(id, x);
+        let polar = pp > 0.04;
+        if polar && dot > 0.0 && dot * dot > p.apical_cos * p.apical_cos * rr * pp {
+            0
+        } else if p.basal_cos <= -1.0
+            || (polar && dot < 0.0 && dot * dot > p.basal_cos * p.basal_cos * rr * pp)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Re-read the cell-cell domain offsets; a schedule can change them.
+    fn refresh_domains(&mut self) {
+        let p = self.model.shared();
+        let (aa, al, ab, lb, bb) = (
+            p.j_apical_apical,
+            p.j_apical_lateral,
+            p.j_apical_basal,
+            p.j_lateral_basal,
+            p.j_basal_basal,
+        );
+        self.domains = [aa, al, ab, lb, bb].iter().any(|&v| v != 0.0).then_some([
+            [aa, al, ab],
+            [al, 0.0, lb],
+            [ab, lb, bb],
+        ]);
+    }
+
     fn contact(&self, a: usize, xa: &[f64; D], b: usize, xb: &[f64; D]) -> f64 {
-        let raw = self.contact_unscaled(a, xa, b, xb);
+        self.contact_classed(a, xa, b, xb, None)
+    }
+
+    /// `contact`, with the face classes of a cell-cell pair already known.
+    fn contact_classed(
+        &self,
+        a: usize,
+        xa: &[f64; D],
+        b: usize,
+        xb: &[f64; D],
+        classes: Option<(usize, usize)>,
+    ) -> f64 {
+        let raw = self.contact_unscaled_classed(a, xa, b, xb, classes);
         if !self.contact_scaled {
             return raw;
         }
@@ -957,7 +1074,14 @@ impl<const D: usize> Morphogenesis<D> {
         raw * k
     }
 
-    fn contact_unscaled(&self, a: usize, xa: &[f64; D], b: usize, xb: &[f64; D]) -> f64 {
+    fn contact_unscaled_classed(
+        &self,
+        a: usize,
+        xa: &[f64; D],
+        b: usize,
+        xb: &[f64; D],
+        classes: Option<(usize, usize)>,
+    ) -> f64 {
         let mix = |early: f64, late: f64, m: f64| early + (late - early) * m;
         let against_lumen = |cell: usize, x: &[f64; D]| {
             let p = self.p(cell);
@@ -967,6 +1091,8 @@ impl<const D: usize> Morphogenesis<D> {
                     p.j_apical_lumen_mature,
                     self.bodies[cell].maturity,
                 )
+            } else if self.is_lateral(cell, x) {
+                p.j_lateral_lumen
             } else {
                 p.j_basolateral_lumen
             }
@@ -975,6 +1101,8 @@ impl<const D: usize> Morphogenesis<D> {
             let p = self.p(cell);
             if p.apical_cos > -1.0 && self.is_apical(cell, x) {
                 p.j_apical_matrix
+            } else if self.is_lateral(cell, x) {
+                p.j_lateral_matrix
             } else {
                 mix(
                     p.j_cell_matrix,
@@ -990,9 +1118,15 @@ impl<const D: usize> Morphogenesis<D> {
                     let p = self.p(id);
                     0.5 * self.bodies[id].maturity * (p.j_cell_cell_mature - p.j_cell_cell)
                 };
+                let domain = self.domains.map_or(0.0, |t| {
+                    let (ca, cb) =
+                        classes.unwrap_or_else(|| (self.face_class(a, xa), self.face_class(b, xb)));
+                    t[ca][cb]
+                });
                 self.model.adhesion[self.bodies[a].type_index][self.bodies[b].type_index]
                     + shift(a)
                     + shift(b)
+                    + domain
             }
             (Kind::Cell, Kind::Lumen) => against_lumen(a, xa),
             (Kind::Lumen, Kind::Cell) => against_lumen(b, xb),
@@ -1073,28 +1207,36 @@ impl<const D: usize> Morphogenesis<D> {
         b: usize,
     ) -> (f64, f64, f64) {
         let shared = self.model.shared();
-        let price = |c: usize, n: usize, y: &[f64; D]| {
+        let price = |c: usize, n: usize, y: &[f64; D], classes: Option<(usize, usize)>| {
             if SCALED {
-                self.contact(c, x, n, y)
+                self.contact_classed(c, x, n, y, classes)
             } else {
-                self.contact_unscaled(c, x, n, y)
+                self.contact_unscaled_classed(c, x, n, y, classes)
             }
         };
+        // With cell-cell domains, each face class is computed once per move:
+        // the moving site's for both owners, and each neighbour's.
+        let cell = |id: usize| self.bodies[id].kind == Kind::Cell;
+        let domains = self.domains.is_some();
+        let class_at_x = |id: usize| (domains && cell(id)).then(|| self.face_class(id, x));
+        let (class_a, class_b) = (class_at_x(a), class_at_x(b));
         let (mut e, mut da, mut db) = (0.0, 0.0, 0.0);
         for &(o, off, w) in &self.stencil {
             let n = self.sites[Self::step(q, off)] as usize;
             let y: [f64; D] = std::array::from_fn(|d| x[d] + o[d]);
+            let class_n = (domains && cell(n)).then(|| self.face_class(n, &y));
+            let pair = |c: Option<usize>| c.zip(class_n);
             if n == a {
                 da += w;
             } else {
                 da -= w;
-                e -= w * price(a, n, &y);
+                e -= w * price(a, n, &y, pair(class_a));
             }
             if n == b {
                 db -= w;
             } else {
                 db += w;
-                e += w * price(b, n, &y);
+                e += w * price(b, n, &y, pair(class_b));
             }
         }
         for (id, dv, di) in [(a, -1.0, da), (b, 1.0, db)] {
@@ -2535,6 +2677,7 @@ impl<const D: usize> Morphogenesis<D> {
 
     /// Everything that happens between blocks of `update_every` sweeps.
     pub fn update(&mut self) {
+        self.refresh_domains();
         self.fuse_lumens();
         let pairs = self.survey();
         self.diffuse();
@@ -2574,6 +2717,7 @@ impl<const D: usize> Morphogenesis<D> {
         let shape: [usize; D] = std::array::from_fn(|d| (hi[d] + 1).saturating_sub(lo[d]));
         let total = shape.iter().product();
         let (mut labels, mut nuclei) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        let mut domains = Vec::with_capacity(total);
         for k in 0..total {
             let (mut rest, mut flat) = (k, 0);
             for d in (0..D).rev() {
@@ -2582,6 +2726,12 @@ impl<const D: usize> Morphogenesis<D> {
             }
             labels.push(self.sites[flat]);
             nuclei.push(self.nuclei[flat]);
+            let id = self.sites[flat] as usize;
+            domains.push(if self.bodies[id].kind == Kind::Cell {
+                1 + self.face_class(id, &self.coord(flat)) as u8
+            } else {
+                0
+            });
         }
         let bodies = self
             .bodies
@@ -2601,6 +2751,7 @@ impl<const D: usize> Morphogenesis<D> {
             shape,
             labels,
             nuclei,
+            domains,
             bodies,
             fields: self.grids.iter().map(field::Grid::values).collect(),
         }
@@ -2847,6 +2998,122 @@ mod tests {
             ..quick()
         };
         assert_consistent([48, 48, 48], p, 1200);
+    }
+
+    /// With apical, lateral and basal faces and cell-cell domain offsets on,
+    /// every priced move matches a full rescan. Face classes depend on each
+    /// cell's centre, which a move shifts slightly; like the apical cone,
+    /// they are held at their pre-move value while a move is priced, so the
+    /// rescan measures them from the same centres.
+    fn assert_domains_consistent<const D: usize>(grid: [usize; D], params: Params, mcs: u64) {
+        // Wide cones, so that all three classes also meet other cells.
+        let params = Params {
+            apical_cos: 0.1,
+            basal_cos: 0.1,
+            j_lateral_matrix: 0.7,
+            j_lateral_lumen: 2.5,
+            ..params
+        };
+        let mut model = TissueModel::single(params);
+        for (name, v) in [
+            ("j_apical_apical", 0.9),
+            ("j_apical_lateral", 1.3),
+            ("j_apical_basal", 1.1),
+            ("j_lateral_basal", 0.4),
+            ("j_basal_basal", 0.7),
+        ] {
+            model.set_shared(name, v).unwrap();
+        }
+        let mut sim = Morphogenesis::<D>::new(grid, 5, model).unwrap();
+        sim.run(RunLimits {
+            max_mcs: mcs,
+            ..LIMITS
+        });
+        assert!(sim.n_cells() > 2, "only {} cells", sim.n_cells());
+        // Give every cell a clear polarity in a random direction: a young
+        // 3D tissue is barely polarised, and the bookkeeping must hold for
+        // any polarity.
+        for id in 0..sim.bodies.len() {
+            if sim.bodies[id].alive && sim.bodies[id].kind == Kind::Cell {
+                let mut v: [f64; D] = std::array::from_fn(|_| sim.gauss());
+                let m = norm(&v);
+                v.iter_mut().for_each(|x| *x /= m);
+                sim.bodies[id].polarity = v;
+            }
+        }
+        // All three classes must occur on cell-cell faces, or the test proves little.
+        let mut seen = [0usize; 3];
+        for &q in &sim.interface.list {
+            let (q, a) = (q as usize, sim.sites[q as usize] as usize);
+            let other_cell = |o: &isize| {
+                let n = sim.sites[Morphogenesis::<D>::step(q, *o)] as usize;
+                n != a && sim.bodies[n].kind == Kind::Cell
+            };
+            if sim.bodies[a].kind == Kind::Cell && sim.faces.iter().any(other_cell) {
+                seen[sim.face_class(a, &sim.coord(q))] += 1;
+            }
+        }
+        assert!(
+            seen.iter().all(|&k| k > 0),
+            "face classes on cell-cell faces: {seen:?}"
+        );
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let q = sim.interface.list[sim.rng.gen_range(0..sim.interface.list.len())] as usize;
+            let s = Morphogenesis::<D>::step(q, sim.faces[sim.rng.gen_range(0..2 * D)]);
+            let (a, b) = (sim.sites[q] as usize, sim.sites[s] as usize);
+            if a == b || sim.bodies[a].volume < 3.0 {
+                continue;
+            }
+            sim.frozen_centres = Some(
+                sim.bodies
+                    .iter()
+                    .map(|b| std::array::from_fn(|d| b.sum[d] / b.volume.max(1.0)))
+                    .collect(),
+            );
+            let x = sim.coord(q);
+            let before = sim.energy();
+            let (e, da, db) = sim.delta(q, &x, a, b);
+            sim.commit(q, &x, a, b, da, db);
+            let after = sim.energy();
+            sim.frozen_centres = None;
+            assert!(
+                (after - before - e).abs() < 1e-6 * before.abs().max(1.0),
+                "{} vs {e}",
+                after - before
+            );
+            checked += 1;
+            if checked == 40 {
+                break;
+            }
+        }
+        assert_eq!(checked, 40);
+    }
+
+    #[test]
+    fn domain_energies_match_a_full_rescan_2d() {
+        assert_domains_consistent([120, 120], quick(), 4000);
+    }
+
+    #[test]
+    fn domain_energies_match_a_full_rescan_3d() {
+        let p = Params {
+            target_volume: 200.0,
+            cycle_mcs: 300.0,
+            lambda_interface: 6e-4,
+            ..quick()
+        };
+        assert_domains_consistent([48, 48, 48], p, 1200);
+    }
+
+    /// The new classes and energies change nothing until switched on.
+    #[test]
+    fn defaults_leave_faces_two_class() {
+        let p = Params::default();
+        assert_eq!(p.basal_cos, -1.0);
+        let m = TissueModel::single(p);
+        let sim = Morphogenesis::<2>::new([40, 40], 1, m).unwrap();
+        assert!(sim.domains.is_none());
     }
 
     #[test]

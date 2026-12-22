@@ -280,7 +280,11 @@ fn snapshot<'py, const D: usize>(py: Python<'py>, s: &Snapshot<D>) -> PyResult<B
     )?;
     out.set_item(
         "nuclei",
-        PyArray1::from_slice_bound(py, &s.nuclei).reshape(shape)?,
+        PyArray1::from_slice_bound(py, &s.nuclei).reshape(shape.clone())?,
+    )?;
+    out.set_item(
+        "domains",
+        PyArray1::from_slice_bound(py, &s.domains).reshape(shape)?,
     )?;
     out.set_item("ids", PyArray1::from_vec_bound(py, ids))?;
     out.set_item("parent", PyArray1::from_vec_bound(py, parent))?;

@@ -228,6 +228,25 @@ print(run.final.lumen_volumes)
 
 `seals_lumens` is a rule that you impose, not something the model predicts. Without it, lumens that meet usually merge. With it, they can still merge where a wall cell dies, and a small lumen can still shrink away.
 
+### Cell domains
+
+Each cell has an apical, a lateral and a basal domain, set by its polarity vector. A site is apical when its direction from the cell's centre lies within the cone of `apical_cos` around the polarity, basal when it lies within the cone of `basal_cos` around the opposite direction, and lateral otherwise. With `basal_cos = -1`, the default, there is no lateral class and everything outside the apical cone is basal, as in earlier versions.
+
+Faces against the matrix and against a lumen are priced by their domain. Between two cells, the five `j_apical_apical` ... `j_basal_basal` offsets are added to the type adhesion according to the domains of the two faces; lateral against lateral gets none. This plays the role of the sub-cellular compartments in CompuCell3D models, without extra objects per cell. With all offsets at 0, cell-cell contact ignores domains and costs nothing extra. With any offset on, each attempt costs about 50% more.
+
+`Snapshot.domains` gives each cell site's domain by the same rule (names in `cpm.DOMAIN_NAMES`), so the domains can be drawn:
+
+```python
+import matplotlib.pyplot as plt
+
+p = {**cpm.PRESETS_3D["cyst"], "apical_cos": 0.81, "basal_cos": 0.62}
+s = cpm.grow((150, 150, 150), seed=1, max_cells=80, tail_mcs=0, **p).final
+k = s.domains.shape[2] // 2
+plt.imshow(s.domains[:, :, k].T, origin="lower", cmap="Set2")  # 0 none, 1 apical, 2 lateral, 3 basal
+```
+
+The apical cone does more than set energies: lumens pump only through apical faces and open only between two apical faces. Narrowing it to give a realistic apical share of the surface (`apical_cos = 0.81`, `basal_cos = 0.62` give about 14% apical, 66% lateral and 20% basal on the 3D cyst) cuts pumping and nucleation. In the multilumen preset, lumens then stayed below 100 sites until `pump_rate` and `nucleation_rate` were raised 2.4-fold and `j_lateral_lumen` and `j_basolateral_lumen` brought down to 4/3 of `j_apical_lumen`.
+
 ### Schedules
 
 Any rate, strength, contact energy or switch can change during a run:
@@ -429,14 +448,22 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 |---|---|---|
 | `j_cell_cell` | 1.6 | Cell to cell of the same type |
 | `j_cell_cell_mature` | 1.6 | Same, after maturation |
-| `j_cell_matrix` | 1.2 | Basal face to matrix |
+| `j_cell_matrix` | 1.2 | Basal face to matrix (every non-apical face while `basal_cos = -1`) |
 | `j_cell_matrix_mature` | 1.2 | Same, after maturation |
+| `j_lateral_matrix` | 1.2 | Lateral face to matrix; used only when `basal_cos > -1` |
 | `j_apical_matrix` | 4 | Apical face to matrix |
 | `j_apical_lumen` | 1.1 | Apical face to lumen |
 | `j_apical_lumen_mature` | 1.1 | Same, after maturation |
-| `j_basolateral_lumen` | 4 | Any other face to lumen |
+| `j_basolateral_lumen` | 4 | Basal face to lumen (every non-apical face while `basal_cos = -1`) |
+| `j_lateral_lumen` | 4 | Lateral face to lumen; used only when `basal_cos > -1` |
 | `j_lumen_matrix` `shared` | 20 | Lumen to matrix |
 | `apical_cos` | 0.35 | Cosine of the apical cone's half-angle; -1 ignores polarity |
+| `basal_cos` | -1 | Cosine of the basal cone's half-angle, around the opposite of the polarity; -1 means no lateral class |
+| `j_apical_apical` `shared` | 0 | Added to cell-cell `J` where apical meets apical; see Cell domains |
+| `j_apical_lateral` `shared` | 0 | Same, apical against lateral |
+| `j_apical_basal` `shared` | 0 | Same, apical against basal |
+| `j_lateral_basal` `shared` | 0 | Same, lateral against basal |
+| `j_basal_basal` `shared` | 0 | Same, basal against basal; lateral against lateral is the base and gets none |
 
 **Lumen and matrix**
 

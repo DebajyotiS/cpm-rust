@@ -18,6 +18,11 @@ pub const SHARED: &[&str] = &[
     "update_every",
     "wide_stencil",
     "uniform_proposal",
+    "j_apical_apical",
+    "j_apical_lateral",
+    "j_apical_basal",
+    "j_lateral_basal",
+    "j_basal_basal",
 ];
 
 /// Cells that arrive from outside once the tissue has grown.

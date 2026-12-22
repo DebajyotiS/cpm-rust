@@ -6,7 +6,9 @@
 //! for every field, its diffusion, decay and boundary value and each type's
 //! secretion, uptake and chemotaxis; then, for every network, its time scale,
 //! parameters, input thresholds or scales, and output multipliers (`die` and
-//! `become` outputs have none). Sampler settings, target
+//! `become` outputs have none); then, for a model with cell domains (any type
+//! with `basal_cos > -1`, or any cell-cell domain offset other than 0), the
+//! five domain offsets and each type's lateral energies. Sampler settings, target
 //! volumes, nuclei and the founders are setup, not unknowns, and never appear.
 
 use super::network::{self, Network};
@@ -14,7 +16,7 @@ use super::schedule::{Change, Target};
 use super::TissueModel;
 
 /// Bumped whenever order, inclusion or encoding changes.
-pub const THETA_VERSION: u32 = 3;
+pub const THETA_VERSION: u32 = 4;
 
 const SHARED_THETA: &[&str] = &[
     "lambda_lumen",
@@ -68,6 +70,24 @@ const PER_TYPE: &[&str] = &[
     "repair_rate",
     "shed_mcs",
 ];
+
+/// Present only for a model with cell domains; see [`has_domains`].
+const DOMAIN_SHARED: &[&str] = &[
+    "j_apical_apical",
+    "j_apical_lateral",
+    "j_apical_basal",
+    "j_lateral_basal",
+    "j_basal_basal",
+];
+const DOMAIN_PER_TYPE: &[&str] = &["j_lateral_matrix", "j_lateral_lumen"];
+
+/// Whether the model uses lateral faces or cell-cell domain offsets.
+pub fn has_domains(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.basal_cos > -1.0)
+        || DOMAIN_SHARED
+            .iter()
+            .any(|p| model.shared().get(p).expect("listed name") != 0.0)
+}
 
 fn pairs(n: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..n).flat_map(move |a| (a..n).map(move |b| (a, b)))
@@ -179,6 +199,12 @@ pub fn names(model: &TissueModel) -> Vec<String> {
                 .map(|s| format!("network[{}].{s}", w.name)),
         );
     }
+    if has_domains(model) {
+        out.extend(DOMAIN_SHARED.iter().map(|s| s.to_string()));
+        for p in DOMAIN_PER_TYPE {
+            out.extend(label.iter().map(|t| format!("{p}[{t}]")));
+        }
+    }
     out
 }
 
@@ -204,6 +230,12 @@ pub fn extract(model: &TissueModel) -> Vec<f64> {
     }
     for w in &model.networks {
         out.extend(network_values(w));
+    }
+    if has_domains(model) {
+        out.extend(DOMAIN_SHARED.iter().map(|p| read(0, p)));
+        for p in DOMAIN_PER_TYPE {
+            out.extend((0..n).map(|t| read(t, p)));
+        }
     }
     out
 }
@@ -262,6 +294,16 @@ pub fn inject(model: &TissueModel, theta: &[f64]) -> Result<TissueModel, String>
     }
     for w in &mut out.networks {
         set_network(w, &mut take);
+    }
+    if has_domains(model) {
+        for p in DOMAIN_SHARED {
+            out.set_shared(p, take())?;
+        }
+        for p in DOMAIN_PER_TYPE {
+            for t in 0..n {
+                out.types[t].set(p, take())?;
+            }
+        }
     }
     out.validate()?;
     Ok(out)
@@ -350,10 +392,30 @@ mod tests {
         let digest = blake3::hash(names(&m).join(",").as_bytes()).to_hex()[..12].to_string();
         assert_eq!(
             (THETA_VERSION, names(&m).len(), digest.as_str()),
-            // Version 3 added fields and networks; a model with neither keeps
-            // the version 2 layout.
-            (3, 91, "1e07440618ed")
+            // Version 3 added fields and networks, version 4 cell domains; a
+            // model with none of them keeps the version 2 layout.
+            (4, 91, "1e07440618ed")
         );
+    }
+
+    #[test]
+    fn domains_extend_the_layout_and_round_trip() {
+        let mut m = two();
+        assert!(!has_domains(&m));
+        m.types[1].basal_cos = 0.6;
+        m.set_shared("j_apical_apical", 0.9).unwrap();
+        m.types[0].j_lateral_matrix = 0.65;
+        let (n, v) = (names(&m), extract(&m));
+        assert_eq!(n.len(), 91 + 5 + 2 * 2);
+        assert_eq!(n[91], "j_apical_apical");
+        assert_eq!(n[96], "j_lateral_matrix[a]");
+        assert_eq!(v[91], 0.9);
+        assert_eq!(v[96], 0.65);
+        let mut shifted = v.clone();
+        shifted[95] = 1.3;
+        let back = inject(&m, &shifted).unwrap();
+        assert_eq!(back.shared().j_basal_basal, 1.3);
+        assert_eq!(extract(&back), shifted);
     }
 
     fn with_biology() -> TissueModel {

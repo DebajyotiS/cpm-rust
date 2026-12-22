@@ -395,11 +395,17 @@ def summarise(
     )
 
 
+#: Names of the values in :attr:`Snapshot.domains`.
+DOMAIN_NAMES = ("none", "apical", "lateral", "basal")
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """State cropped to the tissue. Per-object arrays share the order of `ids`.
 
-    `type_index` is -1 for lumens.
+    `type_index` is -1 for lumens. `domains` gives each cell site's domain by
+    the rule the contact energies use: 1 apical, 2 lateral, 3 basal, and 0
+    for lumen and matrix (names in :data:`DOMAIN_NAMES`).
     """
 
     mcs: int
@@ -420,6 +426,7 @@ class Snapshot:
     centroid: np.ndarray
     polarity: np.ndarray
     type_names: list[str]
+    domains: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
     bits: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint64))
     species: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
     growth_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
