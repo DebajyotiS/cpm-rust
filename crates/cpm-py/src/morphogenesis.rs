@@ -299,6 +299,9 @@ fn snapshot<'py, const D: usize>(py: Python<'py>, s: &Snapshot<D>) -> PyResult<B
         "contact_fraction",
         column(&|i| s.bodies[i].1.contact_fraction),
     )?;
+    out.set_item("volume_target", column(&|i| s.bodies[i].1.volume_target))?;
+    out.set_item("stiffness", column(&|i| s.bodies[i].1.stiffness))?;
+    out.set_item("pressure", column(&|i| s.bodies[i].1.pressure))?;
     out.set_item("dealt", column(&|i| s.bodies[i].1.dealt))?;
     out.set_item("target_faces", column(&|i| s.bodies[i].1.target_faces))?;
     out.set_item("centroid", table(&|i, d| s.bodies[i].1.centroid()[d])?)?;

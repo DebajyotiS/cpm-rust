@@ -40,3 +40,14 @@ def test_new_parameters_join_theta_only_when_used() -> None:
         "lumen_young_mcs",
     ]
     assert space.model(space.extract()).theta_names() == space.names
+
+
+def test_snapshots_report_lumen_pressure() -> None:
+    p = {**cpm.PRESETS_2D["cyst"], "lumen_young_stiffness": 2.0, "lumen_young_mcs": 1e6}
+    final = cpm.grow((160, 160), seed=1, max_cells=20, max_mcs=12000, tail_mcs=500, **p).final
+    lum = final.is_lumen
+    assert lum.any()
+    expected = 2 * p.get("lambda_lumen", cpm.morphogenesis.default_parameters()["lambda_lumen"])
+    expected = expected * final.stiffness[lum] * (final.volume_target[lum] - final.volume[lum])
+    np.testing.assert_allclose(final.pressure[lum], expected, atol=1e-12)
+    assert np.all(final.pressure[~lum] == 0)

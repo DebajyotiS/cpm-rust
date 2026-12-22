@@ -484,7 +484,10 @@ pub struct Body<const D: usize> {
     /// Lumens only: MCS since the lumen opened, and its stiffness as a
     /// multiple of `lambda_lumen`.
     lumen_age: f64,
-    stiffness: f64,
+    pub stiffness: f64,
+    /// Lumens only, filled in snapshots: `2 lambda_lumen stiffness (V* - V)`,
+    /// the pressure the pump and leak see. 0 for cells.
+    pub pressure: f64,
     /// Lumens only: summed pump conductance, its drive-weighted sum, and leak.
     conductance: f64,
     inflow: f64,
@@ -536,6 +539,7 @@ impl<const D: usize> Body<D> {
             contact_fraction: 0.0,
             lumen_age: 0.0,
             stiffness: 1.0,
+            pressure: 0.0,
             conductance: 0.0,
             inflow: 0.0,
             leak: 0.0,
@@ -2991,6 +2995,7 @@ impl<const D: usize> Morphogenesis<D> {
                 0
             });
         }
+        let stiff = self.model.shared().lambda_lumen;
         let bodies = self
             .bodies
             .iter()
@@ -3000,6 +3005,9 @@ impl<const D: usize> Morphogenesis<D> {
             .map(|(i, b)| {
                 let mut b = b.clone();
                 (0..D).for_each(|d| b.sum[d] -= PAD as f64 * b.volume);
+                if b.kind == Kind::Lumen {
+                    b.pressure = 2.0 * stiff * b.stiffness * (b.volume_target - b.volume);
+                }
                 (i as u32, b)
             })
             .collect();
@@ -3514,6 +3522,39 @@ mod tests {
         });
         assert_eq!(old, new);
         assert_ne!(old, run(base));
+    }
+
+    /// Snapshots report each lumen's target, stiffness and pressure.
+    #[test]
+    fn snapshots_report_lumen_pressure() {
+        let p = Params {
+            lumen_young_stiffness: 2.0,
+            lumen_young_mcs: 1e6,
+            ..quick()
+        };
+        let lambda = p.lambda_lumen;
+        let mut sim = Morphogenesis::<2>::new([120, 120], 1, TissueModel::single(p)).unwrap();
+        sim.run(RunLimits {
+            max_mcs: 4000,
+            max_cells: 12,
+            tail_mcs: 500,
+            sample_every: 0,
+        });
+        let snap = sim.snapshot();
+        let lumens: Vec<_> = snap
+            .bodies
+            .iter()
+            .filter(|b| b.1.kind == Kind::Lumen)
+            .collect();
+        assert!(!lumens.is_empty());
+        for (_, b) in &lumens {
+            let expected = 2.0 * lambda * b.stiffness * (b.volume_target - b.volume);
+            assert!((b.pressure - expected).abs() < 1e-12 && b.stiffness > 1.9);
+        }
+        assert!(snap
+            .bodies
+            .iter()
+            .all(|b| b.1.kind == Kind::Lumen || b.1.pressure == 0.0));
     }
 
     /// Young lumens: the energy stays exact while stiffness changes with

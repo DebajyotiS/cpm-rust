@@ -407,7 +407,11 @@ class Snapshot:
     the rule the contact energies use: 1 apical, 2 lateral, 3 basal, and 0
     for lumen and matrix (names in :data:`DOMAIN_NAMES`). `contact_fraction`
     is each cell's running fraction of surface faces against other cells,
-    the signal contact inhibition reads (0 for lumens).
+    the signal contact inhibition reads (0 for lumens). `volume_target` is
+    each body's target volume. For lumens, `stiffness` is the multiple of
+    `lambda_lumen` in force and `pressure` is
+    `2 lambda_lumen stiffness (volume_target - volume)`, the pressure the
+    pump and leak respond to; `pressure` is 0 for cells.
     """
 
     mcs: int
@@ -430,6 +434,9 @@ class Snapshot:
     type_names: list[str]
     domains: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
     contact_fraction: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    volume_target: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    stiffness: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    pressure: np.ndarray = field(default_factory=lambda: np.zeros(0))
     bits: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint64))
     species: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
     growth_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
