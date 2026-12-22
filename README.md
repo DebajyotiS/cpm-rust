@@ -226,7 +226,7 @@ run = cpm.grow((150, 150, 150), seed=36, tissue=several, max_cells=80)
 print(run.final.lumen_volumes)
 ```
 
-`seals_lumens` is a rule that you impose, not something the model predicts. Without it, lumens that meet usually merge. With it, they can still merge where a wall cell dies, and a small lumen can still shrink away.
+`seals_lumens` is a rule that you impose, not something the model predicts; `wall_tear_energy` is the continuous alternative, a barrier that walls give way to when the drive to merge outweighs it. Without it, lumens that meet usually merge. With it, they can still merge where a wall cell dies, and a small lumen can still shrink away.
 
 ### Cell domains
 
@@ -480,6 +480,7 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `nucleation_rate` | 0.002 | Rate at which two facing apical surfaces open a lumen |
 | `lumen_seed_volume` `shared` | 40 | Target volume of a new lumen |
 | `seals_lumens` | 0 | Switch: living cells never tear open between two lumens |
+| `wall_tear_energy` | 0 | Extra energy for a lumen to take a living cell's site where that would join two lumens; continuous version of `seals_lumens` (which is the infinite limit). Useful values are tens of `T`: the barrier competes with the lumen–cell contact energy that a merge removes |
 | `matrix_elasticity` `shared` | 1e-05 | Resistance of the matrix to the tissue's volume |
 
 **Growth and division**

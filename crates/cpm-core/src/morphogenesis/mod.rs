@@ -166,6 +166,13 @@ params! {
     /// junctions and basement membrane prevent. Lumens then join only through
     /// dying cells or other types. At 0 any wall may tear.
     seals_lumens = 0.0;
+    /// Extra energy, in units of `T`, for a lumen to take a site from a
+    /// living cell of this type where that would join two lumens: the cost
+    /// of tearing the wall between them. 0 (the default) lets walls tear as
+    /// freely as any other move; larger values make tearing rarer, as the
+    /// push on the wall must outweigh it. `seals_lumens = 1` is the limit
+    /// of an infinite barrier. A dying cell has none.
+    wall_tear_energy = 0.0;
     matrix_elasticity = 1e-5;
 
     /// Cell cycle length.
@@ -604,6 +611,8 @@ pub struct Morphogenesis<const D: usize> {
     /// Cell-cell offsets by face class (apical, lateral, basal), when any
     /// differs from 0.
     domains: Option<[[f64; 3]; 3]>,
+    /// Lumen fusions so far.
+    fusions: u64,
     /// Test only: the centres that face classes are measured from.
     #[cfg(test)]
     frozen_centres: Option<Vec<[f64; D]>>,
@@ -765,6 +774,7 @@ impl<const D: usize> Morphogenesis<D> {
             contact_scaled: false,
             reads_contacts: false,
             domains: None,
+            fusions: 0,
             #[cfg(test)]
             frozen_centres: None,
         };
@@ -1460,6 +1470,30 @@ impl<const D: usize> Morphogenesis<D> {
             })
     }
 
+    /// The barrier for lumen `b` taking site `q` from `a`: `wall_tear_energy`
+    /// of the wall where that would join two lumens, else 0. A pocket of
+    /// matrix trapped in a wall takes the largest barrier among the types.
+    fn tear_barrier(&self, q: usize, a: usize, b: usize) -> f64 {
+        if self.bodies[b].kind != Kind::Lumen {
+            return 0.0;
+        }
+        let w = match self.bodies[a].kind {
+            Kind::Cell if !self.bodies[a].dying => self.p(a).wall_tear_energy,
+            Kind::Matrix => self
+                .model
+                .types
+                .iter()
+                .map(|t| t.wall_tear_energy)
+                .fold(0.0, f64::max),
+            _ => 0.0,
+        };
+        if w != 0.0 && self.joins_lumens(q, b) {
+            w
+        } else {
+            0.0
+        }
+    }
+
     /// Whether lumen `b` taking site `q` from `a` would tear a sealed wall.
     fn tears_wall(&self, q: usize, a: usize, b: usize) -> bool {
         let sealed = match self.bodies[a].kind {
@@ -1499,6 +1533,7 @@ impl<const D: usize> Morphogenesis<D> {
                         * (0..D).map(|d| body.pull[d] * (x[d] - c[d])).sum::<f64>());
             }
         }
+        e += self.tear_barrier(q, a, b);
         if e > 0.0 && self.rng.gen::<f64>() >= (-e).exp() {
             return;
         }
@@ -1581,6 +1616,7 @@ impl<const D: usize> Morphogenesis<D> {
             let gained = self.bodies[b].volume_target;
             self.bodies[a].volume_target += gained;
             self.bodies[b].alive = false;
+            self.fusions += 1;
         }
     }
 
@@ -3295,6 +3331,85 @@ mod tests {
             (small - 6.0).abs() < 3.0 && (large - 12.0).abs() < 5.0,
             "{small} {large}"
         );
+    }
+
+    /// Lumen fusions in a small 2D tissue that opens many lumens.
+    fn fusions_with(barrier: f64, seal: bool, seed: u64) -> u64 {
+        let p = Params {
+            nucleation_reach: 3.0,
+            nucleation_rate: 0.01,
+            cycle_mcs: 300.0,
+            pump_area: 25.0,
+            pump_rate: 1.0,
+            wall_tear_energy: barrier,
+            seals_lumens: f64::from(u8::from(seal)),
+            ..Params::default()
+        };
+        let mut sim = Morphogenesis::<2>::new([200, 200], seed, TissueModel::single(p)).unwrap();
+        sim.run(RunLimits {
+            max_mcs: 20_000,
+            max_cells: 60,
+            tail_mcs: 1500,
+            sample_every: 0,
+        });
+        sim.fusions
+    }
+
+    /// The barrier makes tearing rarer the higher it is, and a high barrier
+    /// behaves like the seal. Some lumens still meet with the seal on: a new
+    /// lumen opens as a patch that can reach just past `nucleation_reach`.
+    #[test]
+    fn a_wall_tear_barrier_makes_fusions_rarer() {
+        let mean =
+            |b: f64, seal: bool| (1..4).map(|s| fusions_with(b, seal, s)).sum::<u64>() as f64 / 3.0;
+        let (free, low, high, sealed) = (
+            mean(0.0, false),
+            mean(8.0, false),
+            mean(30.0, false),
+            mean(0.0, true),
+        );
+        assert!(free > 1.15 * low && low > 2.5 * high, "{free} {low} {high}");
+        assert!(
+            high < 1.6 * sealed + 10.0,
+            "barrier 30: {high}, seal: {sealed}"
+        );
+    }
+
+    #[test]
+    fn the_tear_barrier_applies_only_to_joining_moves() {
+        let mut m = TissueModel::single(Params {
+            wall_tear_energy: 7.0,
+            ..Params::default()
+        });
+        m.types[0].seals_lumens = 0.0;
+        let mut sim = Morphogenesis::<2>::new([30, 30], 1, m).unwrap();
+        let strides = sim.strides;
+        let flat = |x: usize, y: usize| (x + PAD) * strides[0] + (y + PAD) * strides[1];
+        // Two lumens with one cell between them: lumen | cell | lumen.
+        let (l1, cell, l2) = (sim.bodies.len(), sim.bodies.len() + 1, sim.bodies.len() + 2);
+        sim.bodies.push(Body::new(Kind::Lumen));
+        sim.bodies.push(Body::new(Kind::Cell));
+        sim.bodies.push(Body::new(Kind::Lumen));
+        for y in 10..20 {
+            for x in 5..10 {
+                sim.put(flat(x, y), l1);
+            }
+            for x in 10..12 {
+                sim.put(flat(x, y), cell);
+            }
+            for x in 12..17 {
+                sim.put(flat(x, y), l2);
+            }
+        }
+        // Taking (10, 15) only touches lumen 1 and the cell: no barrier.
+        assert_eq!(sim.tear_barrier(flat(10, 15), cell, l1), 0.0);
+        // Taking (11, 15) would make lumen 1 touch lumen 2.
+        assert_eq!(sim.tear_barrier(flat(11, 15), cell, l1), 7.0);
+        // A cell gaining the site pays nothing.
+        assert_eq!(sim.tear_barrier(flat(11, 15), cell, cell), 0.0);
+        // A dying wall cell gives no barrier.
+        sim.bodies[cell].dying = true;
+        assert_eq!(sim.tear_barrier(flat(11, 15), cell, l1), 0.0);
     }
 
     #[test]

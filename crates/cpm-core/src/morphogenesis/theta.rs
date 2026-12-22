@@ -10,7 +10,8 @@
 //! with `basal_cos > -1`, or any cell-cell domain offset other than 0), the
 //! five domain offsets and each type's lateral energies; then, for a model
 //! with an area-limited pump (any type with `pump_area > 0`), each type's
-//! `pump_area`. Sampler settings, `nucleation_reach`, target
+//! `pump_area`; then, for a model with a wall-tear barrier (any type with
+//! `wall_tear_energy > 0`), each type's `wall_tear_energy`. Sampler settings, `nucleation_reach`, target
 //! volumes, nuclei and the founders are setup, not unknowns, and never appear.
 
 use super::network::{self, Network};
@@ -89,6 +90,11 @@ pub fn has_domains(model: &TissueModel) -> bool {
         || DOMAIN_SHARED
             .iter()
             .any(|p| model.shared().get(p).expect("listed name") != 0.0)
+}
+
+/// Whether any type has a wall-tear barrier.
+pub fn has_tear_barrier(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.wall_tear_energy > 0.0)
 }
 
 /// Whether any type pumps to a set apical area.
@@ -215,6 +221,9 @@ pub fn names(model: &TissueModel) -> Vec<String> {
     if has_area_pump(model) {
         out.extend(label.iter().map(|t| format!("pump_area[{t}]")));
     }
+    if has_tear_barrier(model) {
+        out.extend(label.iter().map(|t| format!("wall_tear_energy[{t}]")));
+    }
     out
 }
 
@@ -249,6 +258,9 @@ pub fn extract(model: &TissueModel) -> Vec<f64> {
     }
     if has_area_pump(model) {
         out.extend((0..n).map(|t| read(t, "pump_area")));
+    }
+    if has_tear_barrier(model) {
+        out.extend((0..n).map(|t| read(t, "wall_tear_energy")));
     }
     out
 }
@@ -321,6 +333,11 @@ pub fn inject(model: &TissueModel, theta: &[f64]) -> Result<TissueModel, String>
     if has_area_pump(model) {
         for t in 0..n {
             out.types[t].set("pump_area", take())?;
+        }
+    }
+    if has_tear_barrier(model) {
+        for t in 0..n {
+            out.types[t].set("wall_tear_energy", take())?;
         }
     }
     out.validate()?;
@@ -438,6 +455,15 @@ mod tests {
         let n = names(&m);
         assert_eq!(&n[n.len() - 2..], ["pump_area[a]", "pump_area[b]"]);
         assert_eq!(extract(&m)[n.len() - 2], 40.0);
+        m.types[1].wall_tear_energy = 12.0;
+        let n = names(&m);
+        assert_eq!(
+            &n[n.len() - 2..],
+            ["wall_tear_energy[a]", "wall_tear_energy[b]"]
+        );
+        assert_eq!(extract(&m)[n.len() - 1], 12.0);
+        let back = inject(&m, &extract(&m)).unwrap();
+        assert_eq!(back.types[1].wall_tear_energy, 12.0);
     }
 
     fn with_biology() -> TissueModel {
