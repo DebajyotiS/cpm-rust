@@ -149,8 +149,10 @@ params! {
     /// Rate at which two facing apical surfaces open a new lumen.
     nucleation_rate = 0.002;
     /// 0 (the default): a cell that touches any lumen cannot open another.
-    /// Above 0: a lumen can open wherever no lumen site lies within this
-    /// many sites, so cells already lining a lumen can open more elsewhere.
+    /// Above 0: a lumen can open wherever neither lumen nor matrix lies
+    /// within this many sites, so cells already lining a lumen can open more
+    /// elsewhere, but only inside the tissue. Without the matrix condition,
+    /// lumens opening between the first few cells break out and split them.
     nucleation_reach = 0.0;
     /// 0 (the default): lumens inflate until their pressure reaches
     /// `pump_pressure`. Above 0: each lining cell pumps
@@ -2240,7 +2242,7 @@ impl<const D: usize> Morphogenesis<D> {
                     || !self.is_apical(a, &self.coord(q))
                     || !self.is_apical(b, &self.coord(n))
                     || !self.may_lose(q)
-                    || (local && self.lumen_near(q, self.p(a).nucleation_reach))
+                    || (local && self.fluid_near(q, self.p(a).nucleation_reach))
                 {
                     continue;
                 }
@@ -2250,8 +2252,8 @@ impl<const D: usize> Morphogenesis<D> {
         }
     }
 
-    /// Whether any lumen site lies within `reach` sites of `q`.
-    fn lumen_near(&self, q: usize, reach: f64) -> bool {
+    /// Whether any lumen or matrix site lies within `reach` sites of `q`.
+    fn fluid_near(&self, q: usize, reach: f64) -> bool {
         let r = reach.ceil() as i64;
         let x = self.coord(q);
         let mut offset = [-r; D];
@@ -2267,7 +2269,7 @@ impl<const D: usize> Morphogenesis<D> {
                     for d in 0..D {
                         flat += (x[d] as i64 + offset[d]) as usize * self.strides[d];
                     }
-                    if self.bodies[self.sites[flat] as usize].kind == Kind::Lumen {
+                    if self.bodies[self.sites[flat] as usize].kind != Kind::Cell {
                         return true;
                     }
                 }
@@ -3189,19 +3191,29 @@ mod tests {
     }
 
     #[test]
-    fn lumen_near_finds_lumens_within_reach() {
+    fn fluid_near_finds_lumen_and_matrix_within_reach() {
         let mut sim =
             Morphogenesis::<2>::new([40, 40], 1, TissueModel::single(Params::default())).unwrap();
-        let id = sim.bodies.len();
-        sim.bodies.push(Body::new(Kind::Lumen));
         let strides = sim.strides;
         let flat = |x: usize, y: usize| (x + PAD) * strides[0] + (y + PAD) * strides[1];
-        let (lumen_site, probe) = (flat(20, 20), flat(20, 23));
-        sim.put(lumen_site, id);
-        assert!(sim.lumen_near(probe, 3.0));
-        assert!(!sim.lumen_near(probe, 2.9));
-        assert!(!sim.lumen_near(flat(22, 22), 2.5));
-        assert!(sim.lumen_near(flat(22, 22), 2.9));
+        // A block of cell, x and y in 10..30, with one lumen site at (20, 20).
+        let cell = sim.bodies.len();
+        sim.bodies.push(Body::new(Kind::Cell));
+        for x in 10..30 {
+            for y in 10..30 {
+                sim.put(flat(x, y), cell);
+            }
+        }
+        let lumen = sim.bodies.len();
+        sim.bodies.push(Body::new(Kind::Lumen));
+        sim.put(flat(20, 20), lumen);
+        assert!(sim.fluid_near(flat(20, 23), 3.0));
+        assert!(!sim.fluid_near(flat(20, 23), 2.9));
+        assert!(!sim.fluid_near(flat(22, 22), 2.5));
+        assert!(sim.fluid_near(flat(22, 22), 2.9));
+        // The matrix counts too: (12, 25) is 3 sites from the block's edge.
+        assert!(!sim.fluid_near(flat(12, 25), 2.9));
+        assert!(sim.fluid_near(flat(12, 25), 3.0));
     }
 
     /// (lumens ever opened, mean apical faces per lining cell on the largest

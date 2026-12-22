@@ -471,7 +471,7 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 |---|---|---|
 | `lambda_lumen` `shared` | 0.02 | Stiffness of the lumen volume |
 | `pump_area` | 0 | Above 0: each lining cell pumps until it has this many apical faces on the lumen, whatever the pressure (`pump_rate` is then volume per MCS per cell) |
-| `nucleation_reach` | 0 | Above 0: a lumen may open wherever no lumen lies within this many sites, even in cells already lining one |
+| `nucleation_reach` | 0 | Above 0: a lumen may open wherever neither lumen nor matrix lies within this many sites, even in cells already lining one |
 | `pump_pressure` | 0.7 | Pressure at which the pump stalls |
 | `pump_pressure_mature` | 0.7 | Same, after maturation |
 | `pump_rate` | 0.04 | Inflow per unit of apical surface |
