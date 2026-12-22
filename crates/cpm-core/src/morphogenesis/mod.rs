@@ -148,6 +148,17 @@ params! {
     leak_rate = 0.02;
     /// Rate at which two facing apical surfaces open a new lumen.
     nucleation_rate = 0.002;
+    /// 0 (the default): a cell that touches any lumen cannot open another.
+    /// Above 0: a lumen can open wherever no lumen site lies within this
+    /// many sites, so cells already lining a lumen can open more elsewhere.
+    nucleation_reach = 0.0;
+    /// 0 (the default): lumens inflate until their pressure reaches
+    /// `pump_pressure`. Above 0: each lining cell pumps
+    /// `pump_rate * (1 - a / pump_area)` per MCS, `a` being its apical faces
+    /// on that lumen, so inflation stops (and reverses) at `pump_area`
+    /// apical faces per lining cell, whatever the pressure. `leak_rate`
+    /// still drains with pressure.
+    pump_area = 0.0;
     lumen_seed_volume = 40.0;
     /// 1 for living cells that never tear open between two lumens, as tight
     /// junctions and basement membrane prevent. Lumens then join only through
@@ -397,6 +408,8 @@ pub struct Body<const D: usize> {
     conductance: f64,
     inflow: f64,
     leak: f64,
+    /// Lumens only: inflow from cells that pump to a set apical area.
+    area_flow: f64,
     links: Vec<(u32, f64)>,
     /// Multipliers set from outside the engine; network outputs multiply onto these.
     pub base: Scales,
@@ -441,6 +454,7 @@ impl<const D: usize> Body<D> {
             conductance: 0.0,
             inflow: 0.0,
             leak: 0.0,
+            area_flow: 0.0,
             links: Vec::new(),
             base: Scales::default(),
             scale: Scales::default(),
@@ -1586,6 +1600,7 @@ impl<const D: usize> Morphogenesis<D> {
             }
             (b.touches_matrix, b.touches_lumen) = (0.0, 0.0);
             (b.conductance, b.inflow, b.leak, b.breach) = (0.0, 0.0, 0.0, 0.0);
+            b.area_flow = 0.0;
         }
         for i in 0..self.interface.list.len() {
             let q = self.interface.list[i] as usize;
@@ -1641,8 +1656,12 @@ impl<const D: usize> Morphogenesis<D> {
                             let rate = p.pump_rate * self.bodies[a].scale.pump;
                             let drive =
                                 p.pump_pressure + (p.pump_pressure_mature - p.pump_pressure) * m;
-                            self.bodies[n].conductance += rate;
-                            self.bodies[n].inflow += rate * drive;
+                            if p.pump_area > 0.0 {
+                                self.bodies[n].area_flow -= rate / p.pump_area;
+                            } else {
+                                self.bodies[n].conductance += rate;
+                                self.bodies[n].inflow += rate * drive;
+                            }
                         }
                     }
                     Kind::Cell if need_pairs && a < n => {
@@ -1655,7 +1674,14 @@ impl<const D: usize> Morphogenesis<D> {
         linings.sort_unstable();
         linings.dedup();
         for (cell, lumen) in linings {
-            self.bodies[lumen].leak += self.p(cell).leak_rate;
+            let (leak, rate, area) = {
+                let p = self.p(cell);
+                (p.leak_rate, p.pump_rate, p.pump_area)
+            };
+            self.bodies[lumen].leak += leak;
+            if area > 0.0 {
+                self.bodies[lumen].area_flow += rate * self.bodies[cell].scale.pump;
+            }
         }
         let mut attacks: Vec<_> = attacks.into_iter().collect();
         attacks.sort_unstable_by_key(|a| a.0);
@@ -2170,8 +2196,9 @@ impl<const D: usize> Morphogenesis<D> {
                 continue;
             }
             let pressure = 2.0 * stiff * (b.volume_target - b.volume);
-            let flow =
-                b.inflow - (b.conductance + b.leak) * pressure - shared.breach_leak * b.breach;
+            let flow = b.inflow + b.area_flow
+                - (b.conductance + b.leak) * pressure
+                - shared.breach_leak * b.breach;
             b.volume_target = (b.volume_target + dt * flow).max(0.0);
         }
     }
@@ -2189,13 +2216,19 @@ impl<const D: usize> Morphogenesis<D> {
             };
             let q = q as usize;
             let a = self.sites[q] as usize;
-            if self.bodies[a].kind != Kind::Cell || self.bodies[a].touches_lumen > 0.0 {
+            if self.bodies[a].kind != Kind::Cell {
+                continue;
+            }
+            let local = self.p(a).nucleation_reach > 0.0;
+            if !local && self.bodies[a].touches_lumen > 0.0 {
                 continue;
             }
             for k in (0..self.faces.len()).step_by(2) {
                 let n = Self::step(q, self.faces[k]);
                 let b = self.sites[n] as usize;
-                if b == a || self.bodies[b].kind != Kind::Cell || self.bodies[b].touches_lumen > 0.0
+                if b == a
+                    || self.bodies[b].kind != Kind::Cell
+                    || (!local && self.bodies[b].touches_lumen > 0.0)
                 {
                     continue;
                 }
@@ -2207,11 +2240,50 @@ impl<const D: usize> Morphogenesis<D> {
                     || !self.is_apical(a, &self.coord(q))
                     || !self.is_apical(b, &self.coord(n))
                     || !self.may_lose(q)
+                    || (local && self.lumen_near(q, self.p(a).nucleation_reach))
                 {
                     continue;
                 }
                 self.open_lumen(q, a, b);
                 break;
+            }
+        }
+    }
+
+    /// Whether any lumen site lies within `reach` sites of `q`.
+    fn lumen_near(&self, q: usize, reach: f64) -> bool {
+        let r = reach.ceil() as i64;
+        let x = self.coord(q);
+        let mut offset = [-r; D];
+        loop {
+            let d2: i64 = offset.iter().map(|o| o * o).sum();
+            if (d2 as f64) <= reach * reach {
+                let inside = (0..D).all(|d| {
+                    let c = x[d] as i64 + offset[d];
+                    c >= 0 && (c as usize) < self.dims[d] + 2 * PAD
+                });
+                if inside {
+                    let mut flat = 0usize;
+                    for d in 0..D {
+                        flat += (x[d] as i64 + offset[d]) as usize * self.strides[d];
+                    }
+                    if self.bodies[self.sites[flat] as usize].kind == Kind::Lumen {
+                        return true;
+                    }
+                }
+            }
+            // Next offset in the cube, like an odometer.
+            let mut d = 0;
+            loop {
+                if d == D {
+                    return false;
+                }
+                offset[d] += 1;
+                if offset[d] <= r {
+                    break;
+                }
+                offset[d] = -r;
+                d += 1;
             }
         }
     }
@@ -3114,6 +3186,103 @@ mod tests {
         let m = TissueModel::single(p);
         let sim = Morphogenesis::<2>::new([40, 40], 1, m).unwrap();
         assert!(sim.domains.is_none());
+    }
+
+    #[test]
+    fn lumen_near_finds_lumens_within_reach() {
+        let mut sim =
+            Morphogenesis::<2>::new([40, 40], 1, TissueModel::single(Params::default())).unwrap();
+        let id = sim.bodies.len();
+        sim.bodies.push(Body::new(Kind::Lumen));
+        let strides = sim.strides;
+        let flat = |x: usize, y: usize| (x + PAD) * strides[0] + (y + PAD) * strides[1];
+        let (lumen_site, probe) = (flat(20, 20), flat(20, 23));
+        sim.put(lumen_site, id);
+        assert!(sim.lumen_near(probe, 3.0));
+        assert!(!sim.lumen_near(probe, 2.9));
+        assert!(!sim.lumen_near(flat(22, 22), 2.5));
+        assert!(sim.lumen_near(flat(22, 22), 2.9));
+    }
+
+    /// (lumens ever opened, mean apical faces per lining cell on the largest
+    /// living lumen).
+    fn lumen_census(p: Params, seed: u64) -> (usize, f64) {
+        let mut sim = Morphogenesis::<2>::new([160, 160], seed, TissueModel::single(p)).unwrap();
+        sim.run(RunLimits {
+            max_mcs: 9000,
+            max_cells: 24,
+            tail_mcs: 2000,
+            sample_every: 0,
+        });
+        let lumens: Vec<usize> = (0..sim.bodies.len())
+            .filter(|&i| sim.bodies[i].alive && sim.bodies[i].kind == Kind::Lumen)
+            .collect();
+        let Some(&big) = lumens
+            .iter()
+            .max_by(|&&a, &&b| sim.bodies[a].volume.total_cmp(&sim.bodies[b].volume))
+        else {
+            return (0, 0.0);
+        };
+        let mut faces: HashMap<usize, f64> = HashMap::new();
+        for q in 0..sim.sites.len() {
+            let a = sim.sites[q] as usize;
+            if sim.bodies[a].kind != Kind::Cell || !sim.is_apical(a, &sim.coord(q)) {
+                continue;
+            }
+            for &o in &sim.faces {
+                if sim.sites[Morphogenesis::<2>::step(q, o)] as usize == big {
+                    *faces.entry(a).or_insert(0.0) += 1.0;
+                }
+            }
+        }
+        let n = faces.len().max(1) as f64;
+        let opened = sim.bodies.iter().filter(|b| b.kind == Kind::Lumen).count();
+        (opened, faces.values().sum::<f64>() / n)
+    }
+
+    #[test]
+    fn local_nucleation_opens_more_lumens() {
+        let p = Params {
+            nucleation_rate: 0.01,
+            cycle_mcs: 300.0,
+            ..Params::default()
+        };
+        let exclusive: usize = (1..4).map(|s| lumen_census(p.clone(), s).0).sum();
+        let local: usize = (1..4)
+            .map(|s| {
+                lumen_census(
+                    Params {
+                        nucleation_reach: 4.0,
+                        ..p.clone()
+                    },
+                    s,
+                )
+                .0
+            })
+            .sum();
+        assert!(local > exclusive, "{local} vs {exclusive}");
+    }
+
+    /// With the area pump, lining cells stop inflating the lumen near
+    /// `pump_area` apical faces each, and a larger set point gives more.
+    #[test]
+    fn the_area_pump_stops_near_its_set_point() {
+        let at = |area: f64| {
+            let p = Params {
+                pump_area: area,
+                pump_rate: 2.0,
+                leak_rate: 0.0,
+                ..Params::default()
+            };
+            (1..4).map(|s| lumen_census(p.clone(), s).1).sum::<f64>() / 3.0
+        };
+        let (small, large) = (at(6.0), at(12.0));
+        eprintln!("apical faces per lining cell: set 6 -> {small:.1}, set 12 -> {large:.1}");
+        assert!(large > small * 1.4, "{small} vs {large}");
+        assert!(
+            (small - 6.0).abs() < 3.0 && (large - 12.0).abs() < 5.0,
+            "{small} {large}"
+        );
     }
 
     #[test]

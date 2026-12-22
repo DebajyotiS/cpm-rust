@@ -8,7 +8,9 @@
 //! parameters, input thresholds or scales, and output multipliers (`die` and
 //! `become` outputs have none); then, for a model with cell domains (any type
 //! with `basal_cos > -1`, or any cell-cell domain offset other than 0), the
-//! five domain offsets and each type's lateral energies. Sampler settings, target
+//! five domain offsets and each type's lateral energies; then, for a model
+//! with an area-limited pump (any type with `pump_area > 0`), each type's
+//! `pump_area`. Sampler settings, `nucleation_reach`, target
 //! volumes, nuclei and the founders are setup, not unknowns, and never appear.
 
 use super::network::{self, Network};
@@ -87,6 +89,11 @@ pub fn has_domains(model: &TissueModel) -> bool {
         || DOMAIN_SHARED
             .iter()
             .any(|p| model.shared().get(p).expect("listed name") != 0.0)
+}
+
+/// Whether any type pumps to a set apical area.
+pub fn has_area_pump(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.pump_area > 0.0)
 }
 
 fn pairs(n: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -205,6 +212,9 @@ pub fn names(model: &TissueModel) -> Vec<String> {
             out.extend(label.iter().map(|t| format!("{p}[{t}]")));
         }
     }
+    if has_area_pump(model) {
+        out.extend(label.iter().map(|t| format!("pump_area[{t}]")));
+    }
     out
 }
 
@@ -236,6 +246,9 @@ pub fn extract(model: &TissueModel) -> Vec<f64> {
         for p in DOMAIN_PER_TYPE {
             out.extend((0..n).map(|t| read(t, p)));
         }
+    }
+    if has_area_pump(model) {
+        out.extend((0..n).map(|t| read(t, "pump_area")));
     }
     out
 }
@@ -303,6 +316,11 @@ pub fn inject(model: &TissueModel, theta: &[f64]) -> Result<TissueModel, String>
             for t in 0..n {
                 out.types[t].set(p, take())?;
             }
+        }
+    }
+    if has_area_pump(model) {
+        for t in 0..n {
+            out.types[t].set("pump_area", take())?;
         }
     }
     out.validate()?;
@@ -416,6 +434,10 @@ mod tests {
         let back = inject(&m, &shifted).unwrap();
         assert_eq!(back.shared().j_basal_basal, 1.3);
         assert_eq!(extract(&back), shifted);
+        m.types[0].pump_area = 40.0;
+        let n = names(&m);
+        assert_eq!(&n[n.len() - 2..], ["pump_area[a]", "pump_area[b]"]);
+        assert_eq!(extract(&m)[n.len() - 2], 40.0);
     }
 
     fn with_biology() -> TissueModel {
