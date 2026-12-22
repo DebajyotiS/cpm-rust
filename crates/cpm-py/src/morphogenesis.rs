@@ -4,8 +4,8 @@
 use cpm_core::morphogenesis::field::Field;
 use cpm_core::morphogenesis::network::{self, BoolNet, Network, OdeNet};
 use cpm_core::morphogenesis::{
-    run_many, summary, theta, Change, Flag, Kind, Moment, Morphogenesis, Outcome, Params, Recruits,
-    RunLimits, Session, Since, Snapshot, Target, TissueModel, SHARED,
+    run_many, summary, theta, Change, Flag, Kind, Merge, Moment, Morphogenesis, Outcome, Params,
+    Recruits, RunLimits, Session, Since, Snapshot, Target, TissueModel, SHARED,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -379,6 +379,35 @@ fn outcome<'py, const D: usize>(py: Python<'py>, o: &Outcome<D>) -> PyResult<Bou
     out.set_item("history", history)?;
     out.set_item("flags", flags)?;
     out.set_item("applied_at", o.applied_at.clone())?;
+    let merges = PyDict::new_bound(py);
+    let m = &o.merges;
+    merges.set_item(
+        "mcs",
+        PyArray1::from_vec_bound(py, m.iter().map(|x| x.mcs as i64).collect()),
+    )?;
+    merges.set_item(
+        "kept",
+        PyArray1::from_vec_bound(py, m.iter().map(|x| x.kept).collect()),
+    )?;
+    merges.set_item(
+        "absorbed",
+        PyArray1::from_vec_bound(py, m.iter().map(|x| x.absorbed).collect()),
+    )?;
+    for (name, f) in [
+        (
+            "kept_volume",
+            (|x: &Merge| x.kept_volume) as fn(&Merge) -> f64,
+        ),
+        ("absorbed_volume", |x| x.absorbed_volume),
+        ("kept_pressure", |x| x.kept_pressure),
+        ("absorbed_pressure", |x| x.absorbed_pressure),
+    ] {
+        merges.set_item(
+            name,
+            PyArray1::from_vec_bound(py, m.iter().map(f).collect()),
+        )?;
+    }
+    out.set_item("merges", merges)?;
     out.set_item("model_hash", &o.model_hash)?;
     out.set_item("mcs", o.mcs)?;
     out.set_item("attempts", o.attempts)?;

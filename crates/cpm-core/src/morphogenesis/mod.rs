@@ -612,9 +612,26 @@ pub struct Snapshot<const D: usize> {
     pub fields: Vec<field::Values<D>>,
 }
 
+/// One lumen fusion, recorded as it happens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Merge {
+    pub mcs: u64,
+    /// The lumen that keeps its id: the first of the two that the interface
+    /// scan finds, not necessarily the larger.
+    pub kept: u32,
+    pub absorbed: u32,
+    pub kept_volume: f64,
+    pub absorbed_volume: f64,
+    /// `2 lambda_lumen stiffness (V* - V)` of each, just before the merge.
+    pub kept_pressure: f64,
+    pub absorbed_pressure: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Outcome<const D: usize> {
     pub snapshots: Vec<Snapshot<D>>,
+    /// Every lumen fusion of the run, in order.
+    pub merges: Vec<Merge>,
     pub mcs: u64,
     /// Interface attempts actually made.
     pub attempts: u64,
@@ -693,6 +710,8 @@ pub struct Morphogenesis<const D: usize> {
     domains: Option<[[f64; 3]; 3]>,
     /// Lumen fusions so far.
     fusions: u64,
+    /// Fusions since the last finished run.
+    merges: Vec<Merge>,
     /// Test only: the centres that face classes are measured from.
     #[cfg(test)]
     frozen_centres: Option<Vec<[f64; D]>>,
@@ -855,6 +874,7 @@ impl<const D: usize> Morphogenesis<D> {
             reads_contacts: false,
             domains: None,
             fusions: 0,
+            merges: Vec::new(),
             #[cfg(test)]
             frozen_centres: None,
         };
@@ -1692,6 +1712,18 @@ impl<const D: usize> Morphogenesis<D> {
                     .flatten()
             });
             let Some((a, b, start)) = pair else { return };
+            let stiff = self.model.shared().lambda_lumen;
+            let pressure = |l: &Body<D>| 2.0 * stiff * l.stiffness * (l.volume_target - l.volume);
+            let (ka, kb) = (&self.bodies[a], &self.bodies[b]);
+            self.merges.push(Merge {
+                mcs: self.mcs,
+                kept: a as u32,
+                absorbed: b as u32,
+                kept_volume: ka.volume,
+                absorbed_volume: kb.volume,
+                kept_pressure: pressure(ka),
+                absorbed_pressure: pressure(kb),
+            });
             for q in self.flood(start, b) {
                 self.put(q, a);
             }
@@ -3151,6 +3183,7 @@ impl<const D: usize> Morphogenesis<D> {
         );
         Outcome {
             flags,
+            merges: std::mem::take(&mut self.merges),
             history: s.history,
             model_hash: s.model_hash,
             applied_at: s.progress.started,
@@ -3668,12 +3701,19 @@ mod tests {
             ..Params::default()
         };
         let mut sim = Morphogenesis::<2>::new([200, 200], seed, TissueModel::single(p)).unwrap();
-        sim.run(RunLimits {
-            max_mcs: 20_000,
-            max_cells: 60,
-            tail_mcs: 1500,
-            sample_every: 0,
-        });
+        let log = sim
+            .run(RunLimits {
+                max_mcs: 20_000,
+                max_cells: 60,
+                tail_mcs: 1500,
+                sample_every: 0,
+            })
+            .merges;
+        assert_eq!(log.len() as u64, sim.fusions);
+        assert!(log
+            .iter()
+            .all(|m| m.kept != m.absorbed && m.absorbed_volume > 0.0));
+        assert!(log.windows(2).all(|w| w[0].mcs <= w[1].mcs));
         sim.fusions
     }
 

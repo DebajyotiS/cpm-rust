@@ -51,3 +51,18 @@ def test_snapshots_report_lumen_pressure() -> None:
     expected = expected * final.stiffness[lum] * (final.volume_target[lum] - final.volume[lum])
     np.testing.assert_allclose(final.pressure[lum], expected, atol=1e-12)
     assert np.all(final.pressure[~lum] == 0)
+
+
+def test_merge_log_records_every_fusion() -> None:
+    p = {
+        "nucleation_reach": 3,
+        "nucleation_rate": 0.01,
+        "cycle_mcs": 300,
+        "pump_area": 25,
+        "pump_area_rate": 1.0,
+    }
+    g = cpm.grow((200, 200), seed=1, max_cells=60, max_mcs=20000, tail_mcs=1500, **p)
+    m = g.merges
+    assert len(m) > 0
+    assert np.all(np.diff(m.mcs) >= 0) and np.all(m.kept != m.absorbed)
+    assert not np.isin(m.absorbed, g.final.ids[g.final.is_lumen]).any()

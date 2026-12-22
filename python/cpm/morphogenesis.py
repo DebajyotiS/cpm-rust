@@ -529,6 +529,28 @@ class History:
 
 
 @dataclass(frozen=True)
+class Merges:
+    """Every lumen fusion of a run, one entry per fusion, in order.
+
+    `kept` is the lumen that keeps its id: the first of the two that the
+    engine's interface scan finds, not necessarily the larger. Volumes and
+    pressures (`2 lambda_lumen stiffness (V* - V)`) are taken just before the
+    fusion.
+    """
+
+    mcs: np.ndarray
+    kept: np.ndarray
+    absorbed: np.ndarray
+    kept_volume: np.ndarray
+    absorbed_volume: np.ndarray
+    kept_pressure: np.ndarray
+    absorbed_pressure: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.mcs)
+
+
+@dataclass(frozen=True)
 class Growth:
     """One finished run.
 
@@ -540,6 +562,7 @@ class Growth:
 
     snapshots: list[Snapshot]
     history: History
+    merges: Merges
     flags: list[tuple[str, float | None]]
     applied_at: list[int | None]
     model_hash: str
@@ -599,6 +622,7 @@ def _growth(model: _cpm.TissueModel, r: dict) -> Growth:
     # Signed, so that differences of times cannot wrap around.
     history["mcs"] = history["mcs"].astype(np.int64)
     r["history"] = History(**history)
+    r["merges"] = Merges(**r["merges"])
     return Growth(**r)
 
 
