@@ -1,0 +1,42 @@
+"""Contact inhibition, the area pump's own rate and young lumens from Python."""
+
+import cpm
+import numpy as np
+
+
+def grow(seed: int, **extra: float) -> cpm.Growth:
+    p = {"cycle_mcs": 600, "nucleation_rate": 0.0, **extra}
+    return cpm.grow((160, 160), seed=seed, max_cells=300, max_mcs=5000, tail_mcs=0, **p)
+
+
+def test_contact_inhibition_slows_growth_and_reports_the_signal() -> None:
+    free, braked = grow(1), grow(1, crit_alpha=0.6)
+    assert braked.final.n_cells < 0.5 * free.final.n_cells
+    s = free.final.contact_fraction[~free.final.is_lumen]
+    assert s.shape == (free.final.n_cells,)
+    assert np.all((s >= 0) & (s <= 1)) and s.mean() > 0.5
+
+
+def test_new_parameters_join_theta_only_when_used() -> None:
+    plain = cpm.ThetaSpace(cpm.PRESETS_2D["cyst"]).names
+    new = ("crit_alpha", "hill_coef", "contact_memory_mcs", "pump_area_rate", "lumen_young")
+    assert not any(n.startswith(new) for n in plain)
+    used = {
+        **cpm.PRESETS_2D["cyst"],
+        "crit_alpha": 0.6,
+        "pump_area": 30,
+        "pump_area_rate": 0.5,
+        "lumen_young_stiffness": 1.5,
+    }
+    space = cpm.ThetaSpace(used)
+    extra = [n for n in space.names if n not in plain]
+    assert [n.split("[")[0] for n in extra] == [
+        "pump_area",
+        "pump_area_rate",
+        "crit_alpha",
+        "hill_coef",
+        "contact_memory_mcs",
+        "lumen_young_stiffness",
+        "lumen_young_mcs",
+    ]
+    assert space.model(space.extract()).theta_names() == space.names

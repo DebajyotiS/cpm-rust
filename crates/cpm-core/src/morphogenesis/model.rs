@@ -12,6 +12,8 @@ pub const SHARED: &[&str] = &[
     "j_lumen_matrix",
     "matrix_elasticity",
     "lumen_seed_volume",
+    "lumen_young_stiffness",
+    "lumen_young_mcs",
     "breach_leak",
     "attractant_range",
     "attractant_half",

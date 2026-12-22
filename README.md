@@ -470,8 +470,10 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | Parameter | Default | Meaning |
 |---|---|---|
 | `lambda_lumen` `shared` | 0.02 | Stiffness of the lumen volume |
-| `pump_area` | 0 | Above 0: each lining cell pumps until it has this many apical faces on the lumen, whatever the pressure (`pump_rate` is then volume per MCS per cell) |
+| `pump_area` | 0 | Above 0: each lining cell pumps until it has this many apical faces on the lumen, whatever the pressure. CompuCell3D's `LumenFlux` rule, `Kl·(nCell − sApical/ApArea)` |
+| `pump_area_rate` | 0 | With `pump_area > 0`: inflow per lining cell, volume per MCS, at no apical contact. 0 falls back to `pump_rate`, which in the default pump is per apical face, so the same value pumps tens of times less in area mode. Set `leak_rate = 0` to match CompuCell3D's `Kp = 0` |
 | `nucleation_reach` | 0 | Above 0: a lumen may open wherever neither lumen nor matrix lies within this many sites, even in cells already lining one |
+| `nucleation_min_cells` | 0 | Above 2: a lumen opens only where apical faces of at least this many cells, the two at the site included, lie within 2 sites. CompuCell3D's `NN = 2` is 3 here |
 | `pump_pressure` | 0.7 | Pressure at which the pump stalls |
 | `pump_pressure_mature` | 0.7 | Same, after maturation |
 | `pump_rate` | 0.04 | Inflow per unit of apical surface |
@@ -479,6 +481,8 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `breach_leak` `shared` | 0.5 | Fluid lost per MCS and face open to the matrix |
 | `nucleation_rate` | 0.002 | Rate at which two facing apical surfaces open a lumen |
 | `lumen_seed_volume` `shared` | 40 | Target volume of a new lumen |
+| `lumen_young_stiffness` `shared` | 1 | Stiffness of a new lumen as a multiple of `lambda_lumen` (CompuCell3D's `nucleate_lambda_factor`) |
+| `lumen_young_mcs` `shared` | 0 | MCS over which a lumen's stiffness goes linearly from `lumen_young_stiffness` to 1; 0 keeps it for the lumen's life |
 | `seals_lumens` | 0 | Switch: living cells never tear open between two lumens |
 | `wall_tear_energy` | 0 | Extra energy for a lumen to take a living cell's site where that would join two lumens; continuous version of `seals_lumens` (which is the infinite limit). Useful values are tens of `T`: the barrier competes with the lumen–cell contact energy that a merge removes |
 | `matrix_elasticity` `shared` | 1e-05 | Resistance of the matrix to the tissue's volume |
@@ -491,6 +495,9 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `cycle_mcs` | 5000 | Length of the cell cycle |
 | `cycle_noise` | 0.2 | Spread of the cycle length |
 | `growth_min_fill` | 0.9 | Growth pauses below this fraction of the target volume |
+| `crit_alpha` | 0 | Contact inhibition, after CompuCell3D's `ContactInhibition`: above 0, growth is multiplied by `α^h(1 − S^h)/(α^h + S^h)`, where `S` is the fraction of the cell's surface faces against other cells (lumen and matrix count in the total only). Cells grow at nearly the full rate while `S < crit_alpha` and stop soon above it |
+| `hill_coef` | 20 | Steepness of the contact-inhibition switch |
+| `contact_memory_mcs` | 50 | Time over which `S` is averaged; CompuCell3D's 0.98 per MCS is 50 |
 | `division_noise` | 0.15 | Tilt of the division axis out of the sheet, in radians; 9 or more is random |
 | `shed_mcs` | 0 | MCS without matrix contact before a cell dies; 0 is never |
 | `death_rate` | 0 | Chance per MCS of dying of age |

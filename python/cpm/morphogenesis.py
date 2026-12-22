@@ -405,7 +405,9 @@ class Snapshot:
 
     `type_index` is -1 for lumens. `domains` gives each cell site's domain by
     the rule the contact energies use: 1 apical, 2 lateral, 3 basal, and 0
-    for lumen and matrix (names in :data:`DOMAIN_NAMES`).
+    for lumen and matrix (names in :data:`DOMAIN_NAMES`). `contact_fraction`
+    is each cell's running fraction of surface faces against other cells,
+    the signal contact inhibition reads (0 for lumens).
     """
 
     mcs: int
@@ -427,6 +429,7 @@ class Snapshot:
     polarity: np.ndarray
     type_names: list[str]
     domains: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    contact_fraction: np.ndarray = field(default_factory=lambda: np.zeros(0))
     bits: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint64))
     species: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
     growth_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
