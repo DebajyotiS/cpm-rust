@@ -66,3 +66,18 @@ def test_merge_log_records_every_fusion() -> None:
     assert len(m) > 0
     assert np.all(np.diff(m.mcs) >= 0) and np.all(m.kept != m.absorbed)
     assert not np.isin(m.absorbed, g.final.ids[g.final.is_lumen]).any()
+
+
+def test_snapshots_report_lumen_pump_terms() -> None:
+    p = {**cpm.PRESETS_2D["cyst"], "pump_area": 25, "pump_area_rate": 0.5}
+    final = cpm.grow((160, 160), seed=1, max_cells=20, max_mcs=12000, tail_mcs=500, **p).final
+    lum = final.is_lumen
+    assert lum.any()
+    assert np.all(final.leak[lum] > 0) and np.any(final.area_flow[lum] != 0)
+    assert np.all(final.breach[~lum] == 0)
+
+
+def test_lumen_seed_radius_is_a_parameter() -> None:
+    p = {**cpm.PRESETS_2D["cyst"], "lumen_seed_radius": 0.5, "lumen_seed_volume": 1}
+    g = cpm.grow((160, 160), seed=1, max_cells=20, max_mcs=12000, tail_mcs=0, **p)
+    assert g.final.n_cells > 0

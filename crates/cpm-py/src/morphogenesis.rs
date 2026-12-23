@@ -302,6 +302,11 @@ fn snapshot<'py, const D: usize>(py: Python<'py>, s: &Snapshot<D>) -> PyResult<B
     out.set_item("volume_target", column(&|i| s.bodies[i].1.volume_target))?;
     out.set_item("stiffness", column(&|i| s.bodies[i].1.stiffness))?;
     out.set_item("pressure", column(&|i| s.bodies[i].1.pressure))?;
+    out.set_item("inflow", column(&|i| s.bodies[i].1.inflow))?;
+    out.set_item("area_flow", column(&|i| s.bodies[i].1.area_flow))?;
+    out.set_item("conductance", column(&|i| s.bodies[i].1.conductance))?;
+    out.set_item("leak", column(&|i| s.bodies[i].1.leak))?;
+    out.set_item("breach", column(&|i| s.bodies[i].1.breach))?;
     out.set_item("dealt", column(&|i| s.bodies[i].1.dealt))?;
     out.set_item("target_faces", column(&|i| s.bodies[i].1.target_faces))?;
     out.set_item("centroid", table(&|i, d| s.bodies[i].1.centroid()[d])?)?;

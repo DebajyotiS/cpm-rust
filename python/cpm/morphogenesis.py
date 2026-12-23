@@ -411,7 +411,12 @@ class Snapshot:
     each body's target volume. For lumens, `stiffness` is the multiple of
     `lambda_lumen` in force and `pressure` is
     `2 lambda_lumen stiffness (volume_target - volume)`, the pressure the
-    pump and leak respond to; `pressure` is 0 for cells.
+    pump and leak respond to; `pressure` is 0 for cells. For lumens,
+    `inflow`, `area_flow`, `conductance`, `leak` and `breach` are the pump
+    terms from the last update: the target changes by
+    `inflow + area_flow - (conductance + leak) * pressure - breach_leak * breach`
+    per MCS. `area_flow` is negative where lining cells have more apical
+    contact than `pump_area`; `breach` counts lumen faces open to the matrix.
     """
 
     mcs: int
@@ -437,6 +442,11 @@ class Snapshot:
     volume_target: np.ndarray = field(default_factory=lambda: np.zeros(0))
     stiffness: np.ndarray = field(default_factory=lambda: np.zeros(0))
     pressure: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    inflow: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    area_flow: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    conductance: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    leak: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    breach: np.ndarray = field(default_factory=lambda: np.zeros(0))
     bits: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint64))
     species: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
     growth_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))

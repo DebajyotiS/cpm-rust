@@ -172,6 +172,11 @@ params! {
     /// one apical piece, so its `NN = 2` is 3 here.
     nucleation_min_cells = 0.0;
     lumen_seed_volume = 40.0;
+    /// Radius of the patch a new lumen opens as, in sites. 0 (the default)
+    /// keeps the built-in patch, the same as 2.45 in 3D and 3.17 in 2D
+    /// (up to 81 and 37 sites); 0.5 opens a single site. Set
+    /// `lumen_seed_volume` to match.
+    lumen_seed_radius = 0.0;
     /// Stiffness of a new lumen, as a multiple of `lambda_lumen` (CC3D's
     /// `nucleate_lambda_factor`). 1 (the default) is off.
     lumen_young_stiffness = 1.0;
@@ -370,6 +375,12 @@ impl Params {
                 self.hill_coef
             ));
         }
+        if self.lumen_seed_radius < 0.0 {
+            return Err(format!(
+                "lumen_seed_radius must be >= 0, got {}",
+                self.lumen_seed_radius
+            ));
+        }
         if self.lumen_young_stiffness <= 0.0 {
             return Err(format!(
                 "lumen_young_stiffness must be positive, got {}",
@@ -473,7 +484,8 @@ pub struct Body<const D: usize> {
     /// Energy gained per site of movement up the attractant gradient.
     pull: [f64; D],
     pub dying: bool,
-    breach: f64,
+    /// Lumens only: lumen faces open to the matrix.
+    pub breach: f64,
     nucleus: f64,
     anchor: usize,
     touches_matrix: f64,
@@ -488,12 +500,16 @@ pub struct Body<const D: usize> {
     /// Lumens only, filled in snapshots: `2 lambda_lumen stiffness (V* - V)`,
     /// the pressure the pump and leak see. 0 for cells.
     pub pressure: f64,
-    /// Lumens only: summed pump conductance, its drive-weighted sum, and leak.
-    conductance: f64,
-    inflow: f64,
-    leak: f64,
-    /// Lumens only: inflow from cells that pump to a set apical area.
-    area_flow: f64,
+    /// Lumens only, from the last update: summed pump conductance, its
+    /// drive-weighted sum, and summed `leak_rate` of the lining cells. The
+    /// target changes by `inflow + area_flow - (conductance + leak) pressure
+    /// - breach_leak breach` per MCS.
+    pub conductance: f64,
+    pub inflow: f64,
+    pub leak: f64,
+    /// Lumens only: inflow from cells that pump to a set apical area,
+    /// negative where lining cells have more apical contact than `pump_area`.
+    pub area_flow: f64,
     links: Vec<(u32, f64)>,
     /// Multipliers set from outside the engine; network outputs multiply onto these.
     pub base: Scales,
@@ -2519,7 +2535,14 @@ impl<const D: usize> Morphogenesis<D> {
         self.bodies[id].anchor = q;
         // A batch of vesicles opens a patch, not a single site.
         let centre = self.coord(q);
-        let reach = if D == 2 { 10.0 } else { 6.0 };
+        let radius = self.model.shared().lumen_seed_radius;
+        let reach = if radius > 0.0 {
+            radius * radius
+        } else if D == 2 {
+            10.0
+        } else {
+            6.0
+        };
         let mut grown = vec![q];
         let mut head = 0;
         while head < grown.len() {
@@ -3555,6 +3578,70 @@ mod tests {
         });
         assert_eq!(old, new);
         assert_ne!(old, run(base));
+    }
+
+    /// `lumen_seed_radius` sets the opening patch; 0 keeps the built-in one.
+    #[test]
+    fn lumen_seed_radius_sets_the_opening_patch() {
+        let patch = |radius: f64| {
+            let p = Params {
+                lumen_seed_radius: radius,
+                ..Params::default()
+            };
+            let mut sim = Morphogenesis::<3>::new([30, 30, 30], 1, TissueModel::single(p)).unwrap();
+            let st = sim.strides;
+            let flat = |x: usize, y: usize, z: usize| {
+                (x + PAD) * st[0] + (y + PAD) * st[1] + (z + PAD) * st[2]
+            };
+            let (a, b) = (sim.bodies.len(), sim.bodies.len() + 1);
+            sim.bodies.push(Body::new(Kind::Cell));
+            sim.bodies.push(Body::new(Kind::Cell));
+            for x in 5..25 {
+                for y in 5..25 {
+                    for z in 5..25 {
+                        sim.put(flat(x, y, z), if x < 15 { a } else { b });
+                    }
+                }
+            }
+            sim.open_lumen(flat(15, 15, 15), b, a);
+            sim.bodies.last().unwrap().volume
+        };
+        assert_eq!(patch(0.5), 1.0);
+        assert_eq!(patch(1.0), 7.0);
+        let built_in = patch(0.0);
+        assert!(built_in > 7.0 && built_in <= 81.0);
+        assert_eq!(patch(2.45), built_in);
+    }
+
+    /// Snapshots carry the pump terms, and they add up to the change in the
+    /// lumen's target over one update.
+    #[test]
+    fn snapshots_report_lumen_pump_terms() {
+        let p = Params {
+            pump_area: 25.0,
+            pump_area_rate: 0.5,
+            ..quick()
+        };
+        let mut sim =
+            Morphogenesis::<2>::new([120, 120], 1, TissueModel::single(p.clone())).unwrap();
+        sim.run(RunLimits {
+            max_mcs: 4000,
+            max_cells: 12,
+            tail_mcs: 500,
+            sample_every: 0,
+        });
+        let lumen = (0..sim.bodies.len())
+            .find(|&i| sim.bodies[i].alive && sim.bodies[i].kind == Kind::Lumen)
+            .expect("a lumen");
+        let b = &sim.bodies[lumen];
+        assert!(b.area_flow != 0.0 && b.leak > 0.0);
+        let before = b.volume_target;
+        let pressure = 2.0 * p.lambda_lumen * b.stiffness * (b.volume_target - b.volume);
+        let flow =
+            b.inflow + b.area_flow - (b.conductance + b.leak) * pressure - p.breach_leak * b.breach;
+        sim.pump();
+        let dt = sim.model.shared().update_every;
+        assert!((sim.bodies[lumen].volume_target - (before + dt * flow).max(0.0)).abs() < 1e-9);
     }
 
     /// Snapshots report each lumen's target, stiffness and pressure.

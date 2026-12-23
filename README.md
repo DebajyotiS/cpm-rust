@@ -481,6 +481,7 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `breach_leak` `shared` | 0.5 | Fluid lost per MCS and face open to the matrix |
 | `nucleation_rate` | 0.002 | Rate at which two facing apical surfaces open a lumen |
 | `lumen_seed_volume` `shared` | 40 | Target volume of a new lumen |
+| `lumen_seed_radius` `shared` | 0 | Radius of the patch a new lumen opens as; 0 keeps the built-in patch (same as 2.45 in 3D, 3.17 in 2D); 0.5 opens a single site. Set `lumen_seed_volume` to match |
 | `lumen_young_stiffness` `shared` | 1 | Stiffness of a new lumen as a multiple of `lambda_lumen` (CompuCell3D's `nucleate_lambda_factor`) |
 | `lumen_young_mcs` `shared` | 0 | MCS over which a lumen's stiffness goes linearly from `lumen_young_stiffness` to 1; 0 keeps it for the lumen's life |
 | `seals_lumens` | 0 | Switch: living cells never tear open between two lumens |
