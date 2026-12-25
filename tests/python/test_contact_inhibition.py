@@ -2,6 +2,7 @@
 
 import cpm
 import numpy as np
+import pytest
 
 
 def grow(seed: int, **extra: float) -> cpm.Growth:
@@ -81,3 +82,17 @@ def test_lumen_seed_radius_is_a_parameter() -> None:
     p = {**cpm.PRESETS_2D["cyst"], "lumen_seed_radius": 0.5, "lumen_seed_volume": 1}
     g = cpm.grow((160, 160), seed=1, max_cells=20, max_mcs=12000, tail_mcs=0, **p)
     assert g.final.n_cells > 0
+
+
+def test_pump_apical_only_is_a_parameter() -> None:
+    p = {**cpm.PRESETS_2D["cyst"], "pump_area": 25, "pump_area_rate": 0.5}
+    leak = p.get("leak_rate", cpm.morphogenesis.default_parameters()["leak_rate"])
+    final = cpm.grow(
+        (160, 160), seed=1, max_cells=20, max_mcs=12000, tail_mcs=500, pump_apical_only=1, **p
+    ).final
+    lum = final.is_lumen
+    assert lum.any()
+    lining = final.leak[lum] / leak
+    np.testing.assert_allclose(lining, np.round(lining), atol=1e-9)
+    with pytest.raises(ValueError, match="non-negative"):
+        cpm.grow((160, 160), seed=1, max_cells=4, max_mcs=10, pump_apical_only=-1, **p)

@@ -472,6 +472,7 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `lambda_lumen` `shared` | 0.02 | Stiffness of the lumen volume |
 | `pump_area` | 0 | Above 0: each lining cell pumps until it has this many apical faces on the lumen, whatever the pressure. CompuCell3D's `LumenFlux` rule, `Kl·(nCell − sApical/ApArea)` |
 | `pump_area_rate` | 0 | With `pump_area > 0`: inflow per lining cell, volume per MCS, at no apical contact. 0 falls back to `pump_rate`, which in the default pump is per apical face, so the same value pumps tens of times less in area mode. Set `leak_rate = 0` to match CompuCell3D's `Kp = 0` |
+| `pump_apical_only` | 0 | 1: a cell lines a lumen, pumping and leaking, only where its apical faces touch it. 0: every cell touching a lumen lines it, on any face, so one touching it only on lateral or basal faces pumps at the full `pump_area_rate` |
 | `nucleation_reach` | 0 | Above 0: a lumen may open wherever neither lumen nor matrix lies within this many sites, even in cells already lining one |
 | `nucleation_min_cells` | 0 | Above 2: a lumen opens only where apical faces of at least this many cells, the two at the site included, lie within 2 sites. CompuCell3D's `NN = 2` is 3 here |
 | `pump_pressure` | 0.7 | Pressure at which the pump stalls |

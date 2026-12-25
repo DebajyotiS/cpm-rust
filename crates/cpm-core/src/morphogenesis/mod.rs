@@ -166,6 +166,13 @@ params! {
     /// in the default pump is per apical face, so that the same number pumps
     /// tens of times less here; set this instead.
     pump_area_rate = 0.0;
+    /// 0 (the default): every cell touching a lumen lines it, so it leaks
+    /// and, with `pump_area > 0`, pumps at `pump_area_rate` less what its
+    /// apical contact takes off, even where it touches the lumen only on
+    /// lateral or basal faces. 1: only a cell whose apical faces touch the
+    /// lumen lines it; one touching it on other faces alone neither pumps
+    /// nor leaks.
+    pump_apical_only = 0.0;
     /// 0 (the default): no extra condition. Above 2: a lumen opens only where
     /// apical faces of at least this many cells, the two at the site
     /// included, lie within 2 sites. CompuCell3D's `NN` counts neighbours of
@@ -335,6 +342,7 @@ impl Params {
             ("breach_leak", self.breach_leak),
             ("contact_memory_mcs", self.contact_memory_mcs),
             ("pump_area_rate", self.pump_area_rate),
+            ("pump_apical_only", self.pump_apical_only),
             ("lumen_young_mcs", self.lumen_young_mcs),
             ("kill_faces", self.kill_faces),
             ("kill_capacity", self.kill_capacity),
@@ -1758,6 +1766,7 @@ impl<const D: usize> Morphogenesis<D> {
             self.model.any(|t| t.polarity_coupling) || self.model.any(|t| t.junction_strength);
         let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
         let mut linings: Vec<(usize, usize)> = Vec::new();
+        let mut apical_linings: Vec<(usize, usize)> = Vec::new();
         let mut attacks: HashMap<(usize, usize), f64> = HashMap::new();
         let mut cue = vec![[0.0; D]; self.bodies.len()];
         let mut lumen_cue = vec![[0.0; D]; self.bodies.len()];
@@ -1821,6 +1830,9 @@ impl<const D: usize> Morphogenesis<D> {
                             linings.push((a, n));
                         }
                         if apical {
+                            if apical_linings.last() != Some(&(a, n)) {
+                                apical_linings.push((a, n));
+                            }
                             let (p, m) = (self.p(a), self.bodies[a].maturity);
                             let rate = p.pump_rate * self.bodies[a].scale.pump;
                             let drive =
@@ -1845,11 +1857,21 @@ impl<const D: usize> Morphogenesis<D> {
         }
         linings.sort_unstable();
         linings.dedup();
+        apical_linings.sort_unstable();
+        apical_linings.dedup();
         for (cell, lumen) in linings {
-            let (leak, rate, area) = {
+            let (leak, rate, area, apical_only) = {
                 let p = self.p(cell);
-                (p.leak_rate, p.area_rate(), p.pump_area)
+                (
+                    p.leak_rate,
+                    p.area_rate(),
+                    p.pump_area,
+                    p.pump_apical_only > 0.0,
+                )
             };
+            if apical_only && apical_linings.binary_search(&(cell, lumen)).is_err() {
+                continue;
+            }
             self.bodies[lumen].leak += leak;
             if area > 0.0 {
                 self.bodies[lumen].area_flow += rate * self.bodies[cell].scale.pump;
@@ -3642,6 +3664,106 @@ mod tests {
         sim.pump();
         let dt = sim.model.shared().update_every;
         assert!((sim.bodies[lumen].volume_target - (before + dt * flow).max(0.0)).abs() < 1e-9);
+    }
+
+    /// Cells touching each lumen, on any face and on apical faces, counted
+    /// straight off the lattice with the current polarities.
+    fn lumen_linings(sim: &Morphogenesis<2>) -> HashMap<usize, (usize, usize)> {
+        let mut any: Vec<(usize, usize)> = Vec::new();
+        let mut apical: Vec<(usize, usize)> = Vec::new();
+        for &q in &sim.interface.list {
+            let q = q as usize;
+            let a = sim.sites[q] as usize;
+            if a == 0 || sim.bodies[a].kind != Kind::Cell {
+                continue;
+            }
+            let x = sim.coord(q);
+            let up = sim.is_apical(a, &x);
+            for &o in &sim.faces {
+                let n = sim.sites[Morphogenesis::<2>::step(q, o)] as usize;
+                if n != a && sim.bodies[n].kind == Kind::Lumen {
+                    any.push((n, a));
+                    if up {
+                        apical.push((n, a));
+                    }
+                }
+            }
+        }
+        for v in [&mut any, &mut apical] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let mut out: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (l, _) in any {
+            out.entry(l).or_default().0 += 1;
+        }
+        for (l, _) in apical {
+            out.entry(l).or_default().1 += 1;
+        }
+        out
+    }
+
+    /// With `pump_apical_only`, a lumen leaks and pumps through the cells
+    /// whose apical faces touch it, not through every cell that touches it.
+    #[test]
+    fn pump_apical_only_counts_apical_linings() {
+        let mut found_side_contact = false;
+        for apical_only in [0.0, 1.0] {
+            let p = Params {
+                pump_area: 25.0,
+                pump_area_rate: 0.5,
+                pump_apical_only: apical_only,
+                ..quick()
+            };
+            let mut sim =
+                Morphogenesis::<2>::new([120, 120], 1, TissueModel::single(p.clone())).unwrap();
+            sim.run(RunLimits {
+                max_mcs: 4000,
+                max_cells: 12,
+                tail_mcs: 500,
+                sample_every: 0,
+            });
+            // Turn one lining cell away from the lumen, so that it touches
+            // the lumen off its apical faces.
+            let (lumen, cell) = sim
+                .interface
+                .list
+                .iter()
+                .map(|&q| q as usize)
+                .find_map(|q| {
+                    let a = sim.sites[q] as usize;
+                    (a != 0 && sim.bodies[a].kind == Kind::Cell)
+                        .then(|| {
+                            sim.faces.iter().find_map(|&o| {
+                                let n = sim.sites[Morphogenesis::<2>::step(q, o)] as usize;
+                                (sim.bodies[n].kind == Kind::Lumen).then_some((n, a))
+                            })
+                        })
+                        .flatten()
+                })
+                .expect("a lining cell");
+            let c = sim.bodies[cell].centroid();
+            let l = sim.bodies[lumen].centroid();
+            sim.bodies[cell].polarity = std::array::from_fn(|d| c[d] - l[d]);
+            let counts = lumen_linings(&sim);
+            sim.survey();
+            assert!(!counts.is_empty(), "no lumen formed");
+            for (&lumen, &(any, apical)) in &counts {
+                let b = &sim.bodies[lumen];
+                let lining = if apical_only > 0.0 { apical } else { any };
+                assert!(
+                    (b.leak - p.leak_rate * lining as f64).abs() < 1e-9,
+                    "leak {} for {lining} lining cells",
+                    b.leak
+                );
+                assert!(b.area_flow <= p.pump_area_rate * lining as f64 + 1e-9);
+                found_side_contact |= any > apical;
+            }
+        }
+        assert!(
+            found_side_contact,
+            "no cell touched a lumen off its apical faces"
+        );
     }
 
     /// Snapshots report each lumen's target, stiffness and pressure.
