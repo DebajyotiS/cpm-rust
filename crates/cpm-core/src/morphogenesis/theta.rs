@@ -6,15 +6,26 @@
 //! for every field, its diffusion, decay and boundary value and each type's
 //! secretion, uptake and chemotaxis; then, for every network, its time scale,
 //! parameters, input thresholds or scales, and output multipliers (`die` and
-//! `become` outputs have none). Sampler settings, target
-//! volumes, nuclei and the founders are setup, not unknowns, and never appear.
+//! `become` outputs have none); then, for a model with cell domains (any type
+//! with `basal_cos > -1`, or any cell-cell domain offset other than 0), the
+//! five domain offsets and each type's lateral energies; then, for a model
+//! with an area-limited pump (any type with `pump_area > 0`), each type's
+//! `pump_area` and `pump_area_rate`; then, for a model with a wall-tear
+//! barrier (any type with `wall_tear_energy > 0`), each type's
+//! `wall_tear_energy`; then, for a model with contact inhibition (any type
+//! with `crit_alpha > 0`), each type's `crit_alpha`, `hill_coef` and
+//! `contact_memory_mcs`; then, for a model with young-lumen stiffness
+//! (`lumen_young_stiffness != 1`), `lumen_young_stiffness` and
+//! `lumen_young_mcs`. Sampler settings, `nucleation_reach`,
+//! `nucleation_min_cells`, target volumes, nuclei and the founders are setup,
+//! not unknowns, and never appear.
 
 use super::network::{self, Network};
 use super::schedule::{Change, Target};
 use super::TissueModel;
 
 /// Bumped whenever order, inclusion or encoding changes.
-pub const THETA_VERSION: u32 = 3;
+pub const THETA_VERSION: u32 = 4;
 
 const SHARED_THETA: &[&str] = &[
     "lambda_lumen",
@@ -68,6 +79,48 @@ const PER_TYPE: &[&str] = &[
     "repair_rate",
     "shed_mcs",
 ];
+
+/// Present only for a model with cell domains; see [`has_domains`].
+const DOMAIN_SHARED: &[&str] = &[
+    "j_apical_apical",
+    "j_apical_lateral",
+    "j_apical_basal",
+    "j_lateral_basal",
+    "j_basal_basal",
+];
+const DOMAIN_PER_TYPE: &[&str] = &["j_lateral_matrix", "j_lateral_lumen"];
+
+/// Whether the model uses lateral faces or cell-cell domain offsets.
+pub fn has_domains(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.basal_cos > -1.0)
+        || DOMAIN_SHARED
+            .iter()
+            .any(|p| model.shared().get(p).expect("listed name") != 0.0)
+}
+
+/// Whether any type has a wall-tear barrier.
+pub fn has_tear_barrier(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.wall_tear_energy > 0.0)
+}
+
+const AREA_PUMP: &[&str] = &["pump_area", "pump_area_rate"];
+const CONTACT_INHIBITION: &[&str] = &["crit_alpha", "hill_coef", "contact_memory_mcs"];
+const YOUNG_LUMEN: &[&str] = &["lumen_young_stiffness", "lumen_young_mcs"];
+
+/// Whether any type has contact inhibition.
+pub fn has_contact_inhibition(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.crit_alpha > 0.0)
+}
+
+/// Whether new lumens have their own stiffness.
+pub fn has_young_lumens(model: &TissueModel) -> bool {
+    model.shared().lumen_young_stiffness != 1.0
+}
+
+/// Whether any type pumps to a set apical area.
+pub fn has_area_pump(model: &TissueModel) -> bool {
+    model.types.iter().any(|t| t.pump_area > 0.0)
+}
 
 fn pairs(n: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..n).flat_map(move |a| (a..n).map(move |b| (a, b)))
@@ -179,6 +232,29 @@ pub fn names(model: &TissueModel) -> Vec<String> {
                 .map(|s| format!("network[{}].{s}", w.name)),
         );
     }
+    if has_domains(model) {
+        out.extend(DOMAIN_SHARED.iter().map(|s| s.to_string()));
+        for p in DOMAIN_PER_TYPE {
+            out.extend(label.iter().map(|t| format!("{p}[{t}]")));
+        }
+    }
+    let per_type = |out: &mut Vec<String>, list: &[&str]| {
+        for p in list {
+            out.extend(label.iter().map(|t| format!("{p}[{t}]")));
+        }
+    };
+    if has_area_pump(model) {
+        per_type(&mut out, AREA_PUMP);
+    }
+    if has_tear_barrier(model) {
+        per_type(&mut out, &["wall_tear_energy"]);
+    }
+    if has_contact_inhibition(model) {
+        per_type(&mut out, CONTACT_INHIBITION);
+    }
+    if has_young_lumens(model) {
+        out.extend(YOUNG_LUMEN.iter().map(|s| s.to_string()));
+    }
     out
 }
 
@@ -204,6 +280,29 @@ pub fn extract(model: &TissueModel) -> Vec<f64> {
     }
     for w in &model.networks {
         out.extend(network_values(w));
+    }
+    if has_domains(model) {
+        out.extend(DOMAIN_SHARED.iter().map(|p| read(0, p)));
+        for p in DOMAIN_PER_TYPE {
+            out.extend((0..n).map(|t| read(t, p)));
+        }
+    }
+    let mut per_type = |list: &[&str]| {
+        for p in list {
+            out.extend((0..n).map(|t| read(t, p)));
+        }
+    };
+    if has_area_pump(model) {
+        per_type(AREA_PUMP);
+    }
+    if has_tear_barrier(model) {
+        per_type(&["wall_tear_energy"]);
+    }
+    if has_contact_inhibition(model) {
+        per_type(CONTACT_INHIBITION);
+    }
+    if has_young_lumens(model) {
+        out.extend(YOUNG_LUMEN.iter().map(|p| read(0, p)));
     }
     out
 }
@@ -262,6 +361,35 @@ pub fn inject(model: &TissueModel, theta: &[f64]) -> Result<TissueModel, String>
     }
     for w in &mut out.networks {
         set_network(w, &mut take);
+    }
+    if has_domains(model) {
+        for p in DOMAIN_SHARED {
+            out.set_shared(p, take())?;
+        }
+        for p in DOMAIN_PER_TYPE {
+            for t in 0..n {
+                out.types[t].set(p, take())?;
+            }
+        }
+    }
+    let blocks: [(bool, &[&str]); 3] = [
+        (has_area_pump(model), AREA_PUMP),
+        (has_tear_barrier(model), &["wall_tear_energy"]),
+        (has_contact_inhibition(model), CONTACT_INHIBITION),
+    ];
+    for (used, list) in blocks {
+        if used {
+            for p in list {
+                for t in 0..n {
+                    out.types[t].set(p, take())?;
+                }
+            }
+        }
+    }
+    if has_young_lumens(model) {
+        for p in YOUNG_LUMEN {
+            out.set_shared(p, take())?;
+        }
     }
     out.validate()?;
     Ok(out)
@@ -350,10 +478,64 @@ mod tests {
         let digest = blake3::hash(names(&m).join(",").as_bytes()).to_hex()[..12].to_string();
         assert_eq!(
             (THETA_VERSION, names(&m).len(), digest.as_str()),
-            // Version 3 added fields and networks; a model with neither keeps
-            // the version 2 layout.
-            (3, 91, "1e07440618ed")
+            // Version 3 added fields and networks, version 4 cell domains; a
+            // model with none of them keeps the version 2 layout.
+            (4, 91, "1e07440618ed")
         );
+    }
+
+    #[test]
+    fn domains_extend_the_layout_and_round_trip() {
+        let mut m = two();
+        assert!(!has_domains(&m));
+        m.types[1].basal_cos = 0.6;
+        m.set_shared("j_apical_apical", 0.9).unwrap();
+        m.types[0].j_lateral_matrix = 0.65;
+        let (n, v) = (names(&m), extract(&m));
+        assert_eq!(n.len(), 91 + 5 + 2 * 2);
+        assert_eq!(n[91], "j_apical_apical");
+        assert_eq!(n[96], "j_lateral_matrix[a]");
+        assert_eq!(v[91], 0.9);
+        assert_eq!(v[96], 0.65);
+        let mut shifted = v.clone();
+        shifted[95] = 1.3;
+        let back = inject(&m, &shifted).unwrap();
+        assert_eq!(back.shared().j_basal_basal, 1.3);
+        assert_eq!(extract(&back), shifted);
+        m.types[0].pump_area = 40.0;
+        m.types[1].pump_area_rate = 0.8;
+        let n = names(&m);
+        assert_eq!(
+            &n[n.len() - 4..],
+            [
+                "pump_area[a]",
+                "pump_area[b]",
+                "pump_area_rate[a]",
+                "pump_area_rate[b]"
+            ]
+        );
+        assert_eq!(extract(&m)[n.len() - 4], 40.0);
+        assert_eq!(extract(&m)[n.len() - 1], 0.8);
+        m.types[1].wall_tear_energy = 12.0;
+        let n = names(&m);
+        assert_eq!(
+            &n[n.len() - 2..],
+            ["wall_tear_energy[a]", "wall_tear_energy[b]"]
+        );
+        assert_eq!(extract(&m)[n.len() - 1], 12.0);
+        let back = inject(&m, &extract(&m)).unwrap();
+        assert_eq!(back.types[1].wall_tear_energy, 12.0);
+        m.types[0].crit_alpha = 0.6;
+        m.set_shared("lumen_young_stiffness", 1.5).unwrap();
+        let (n, mut v) = (names(&m), extract(&m));
+        let k = n.len();
+        assert_eq!(n[k - 8], "crit_alpha[a]");
+        assert_eq!(&n[k - 2..], ["lumen_young_stiffness", "lumen_young_mcs"]);
+        assert_eq!((v[k - 8], v[k - 6], v[k - 2]), (0.6, 20.0, 1.5));
+        v[k - 1] = 300.0;
+        let back = inject(&m, &v).unwrap();
+        assert_eq!(back.shared().lumen_young_mcs, 300.0);
+        assert_eq!(extract(&back), v);
     }
 
     fn with_biology() -> TissueModel {

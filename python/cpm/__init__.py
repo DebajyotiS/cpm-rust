@@ -8,6 +8,7 @@ cell count that targets a given confluence.
 
 from .model import CPM
 from .morphogenesis import (
+    DOMAIN_NAMES,
     PRESETS_2D,
     PRESETS_3D,
     T_CELL_3D,
@@ -16,6 +17,7 @@ from .morphogenesis import (
     Field,
     Growth,
     Input,
+    Merges,
     OdeNetwork,
     Output,
     Run,
@@ -45,6 +47,8 @@ __all__ = [
     "grow",
     "grow_many",
     "Growth",
+    "Merges",
+    "DOMAIN_NAMES",
     "Snapshot",
     "PRESETS_2D",
     "PRESETS_3D",

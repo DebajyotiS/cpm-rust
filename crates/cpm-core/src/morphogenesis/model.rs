@@ -12,12 +12,20 @@ pub const SHARED: &[&str] = &[
     "j_lumen_matrix",
     "matrix_elasticity",
     "lumen_seed_volume",
+    "lumen_seed_radius",
+    "lumen_young_stiffness",
+    "lumen_young_mcs",
     "breach_leak",
     "attractant_range",
     "attractant_half",
     "update_every",
     "wide_stencil",
     "uniform_proposal",
+    "j_apical_apical",
+    "j_apical_lateral",
+    "j_apical_basal",
+    "j_lateral_basal",
+    "j_basal_basal",
 ];
 
 /// Cells that arrive from outside once the tissue has grown.

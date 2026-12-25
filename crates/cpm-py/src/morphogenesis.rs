@@ -4,8 +4,8 @@
 use cpm_core::morphogenesis::field::Field;
 use cpm_core::morphogenesis::network::{self, BoolNet, Network, OdeNet};
 use cpm_core::morphogenesis::{
-    run_many, summary, theta, Change, Flag, Kind, Moment, Morphogenesis, Outcome, Params, Recruits,
-    RunLimits, Session, Since, Snapshot, Target, TissueModel, SHARED,
+    run_many, summary, theta, Change, Flag, Kind, Merge, Moment, Morphogenesis, Outcome, Params,
+    Recruits, RunLimits, Session, Since, Snapshot, Target, TissueModel, SHARED,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -280,7 +280,11 @@ fn snapshot<'py, const D: usize>(py: Python<'py>, s: &Snapshot<D>) -> PyResult<B
     )?;
     out.set_item(
         "nuclei",
-        PyArray1::from_slice_bound(py, &s.nuclei).reshape(shape)?,
+        PyArray1::from_slice_bound(py, &s.nuclei).reshape(shape.clone())?,
+    )?;
+    out.set_item(
+        "domains",
+        PyArray1::from_slice_bound(py, &s.domains).reshape(shape)?,
     )?;
     out.set_item("ids", PyArray1::from_vec_bound(py, ids))?;
     out.set_item("parent", PyArray1::from_vec_bound(py, parent))?;
@@ -291,6 +295,18 @@ fn snapshot<'py, const D: usize>(py: Python<'py>, s: &Snapshot<D>) -> PyResult<B
     out.set_item("interface", column(&|i| s.bodies[i].1.interface))?;
     out.set_item("maturity", column(&|i| s.bodies[i].1.maturity))?;
     out.set_item("damage", column(&|i| s.bodies[i].1.damage))?;
+    out.set_item(
+        "contact_fraction",
+        column(&|i| s.bodies[i].1.contact_fraction),
+    )?;
+    out.set_item("volume_target", column(&|i| s.bodies[i].1.volume_target))?;
+    out.set_item("stiffness", column(&|i| s.bodies[i].1.stiffness))?;
+    out.set_item("pressure", column(&|i| s.bodies[i].1.pressure))?;
+    out.set_item("inflow", column(&|i| s.bodies[i].1.inflow))?;
+    out.set_item("area_flow", column(&|i| s.bodies[i].1.area_flow))?;
+    out.set_item("conductance", column(&|i| s.bodies[i].1.conductance))?;
+    out.set_item("leak", column(&|i| s.bodies[i].1.leak))?;
+    out.set_item("breach", column(&|i| s.bodies[i].1.breach))?;
     out.set_item("dealt", column(&|i| s.bodies[i].1.dealt))?;
     out.set_item("target_faces", column(&|i| s.bodies[i].1.target_faces))?;
     out.set_item("centroid", table(&|i, d| s.bodies[i].1.centroid()[d])?)?;
@@ -368,6 +384,35 @@ fn outcome<'py, const D: usize>(py: Python<'py>, o: &Outcome<D>) -> PyResult<Bou
     out.set_item("history", history)?;
     out.set_item("flags", flags)?;
     out.set_item("applied_at", o.applied_at.clone())?;
+    let merges = PyDict::new_bound(py);
+    let m = &o.merges;
+    merges.set_item(
+        "mcs",
+        PyArray1::from_vec_bound(py, m.iter().map(|x| x.mcs as i64).collect()),
+    )?;
+    merges.set_item(
+        "kept",
+        PyArray1::from_vec_bound(py, m.iter().map(|x| x.kept).collect()),
+    )?;
+    merges.set_item(
+        "absorbed",
+        PyArray1::from_vec_bound(py, m.iter().map(|x| x.absorbed).collect()),
+    )?;
+    for (name, f) in [
+        (
+            "kept_volume",
+            (|x: &Merge| x.kept_volume) as fn(&Merge) -> f64,
+        ),
+        ("absorbed_volume", |x| x.absorbed_volume),
+        ("kept_pressure", |x| x.kept_pressure),
+        ("absorbed_pressure", |x| x.absorbed_pressure),
+    ] {
+        merges.set_item(
+            name,
+            PyArray1::from_vec_bound(py, m.iter().map(f).collect()),
+        )?;
+    }
+    out.set_item("merges", merges)?;
     out.set_item("model_hash", &o.model_hash)?;
     out.set_item("mcs", o.mcs)?;
     out.set_item("attempts", o.attempts)?;

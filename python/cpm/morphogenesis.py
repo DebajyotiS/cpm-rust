@@ -395,11 +395,28 @@ def summarise(
     )
 
 
+#: Names of the values in :attr:`Snapshot.domains`.
+DOMAIN_NAMES = ("none", "apical", "lateral", "basal")
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """State cropped to the tissue. Per-object arrays share the order of `ids`.
 
-    `type_index` is -1 for lumens.
+    `type_index` is -1 for lumens. `domains` gives each cell site's domain by
+    the rule the contact energies use: 1 apical, 2 lateral, 3 basal, and 0
+    for lumen and matrix (names in :data:`DOMAIN_NAMES`). `contact_fraction`
+    is each cell's running fraction of surface faces against other cells,
+    the signal contact inhibition reads (0 for lumens). `volume_target` is
+    each body's target volume. For lumens, `stiffness` is the multiple of
+    `lambda_lumen` in force and `pressure` is
+    `2 lambda_lumen stiffness (volume_target - volume)`, the pressure the
+    pump and leak respond to; `pressure` is 0 for cells. For lumens,
+    `inflow`, `area_flow`, `conductance`, `leak` and `breach` are the pump
+    terms from the last update: the target changes by
+    `inflow + area_flow - (conductance + leak) * pressure - breach_leak * breach`
+    per MCS. `area_flow` is negative where lining cells have more apical
+    contact than `pump_area`; `breach` counts lumen faces open to the matrix.
     """
 
     mcs: int
@@ -420,6 +437,16 @@ class Snapshot:
     centroid: np.ndarray
     polarity: np.ndarray
     type_names: list[str]
+    domains: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    contact_fraction: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    volume_target: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    stiffness: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    pressure: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    inflow: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    area_flow: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    conductance: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    leak: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    breach: np.ndarray = field(default_factory=lambda: np.zeros(0))
     bits: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint64))
     species: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
     growth_scale: np.ndarray = field(default_factory=lambda: np.zeros(0))
@@ -512,6 +539,28 @@ class History:
 
 
 @dataclass(frozen=True)
+class Merges:
+    """Every lumen fusion of a run, one entry per fusion, in order.
+
+    `kept` is the lumen that keeps its id: the first of the two that the
+    engine's interface scan finds, not necessarily the larger. Volumes and
+    pressures (`2 lambda_lumen stiffness (V* - V)`) are taken just before the
+    fusion.
+    """
+
+    mcs: np.ndarray
+    kept: np.ndarray
+    absorbed: np.ndarray
+    kept_volume: np.ndarray
+    absorbed_volume: np.ndarray
+    kept_pressure: np.ndarray
+    absorbed_pressure: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.mcs)
+
+
+@dataclass(frozen=True)
 class Growth:
     """One finished run.
 
@@ -523,6 +572,7 @@ class Growth:
 
     snapshots: list[Snapshot]
     history: History
+    merges: Merges
     flags: list[tuple[str, float | None]]
     applied_at: list[int | None]
     model_hash: str
@@ -582,6 +632,7 @@ def _growth(model: _cpm.TissueModel, r: dict) -> Growth:
     # Signed, so that differences of times cannot wrap around.
     history["mcs"] = history["mcs"].astype(np.int64)
     r["history"] = History(**history)
+    r["merges"] = Merges(**r["merges"])
     return Growth(**r)
 
 

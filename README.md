@@ -226,7 +226,26 @@ run = cpm.grow((150, 150, 150), seed=36, tissue=several, max_cells=80)
 print(run.final.lumen_volumes)
 ```
 
-`seals_lumens` is a rule that you impose, not something the model predicts. Without it, lumens that meet usually merge. With it, they can still merge where a wall cell dies, and a small lumen can still shrink away.
+`seals_lumens` is a rule that you impose, not something the model predicts; `wall_tear_energy` is the continuous alternative, a barrier that walls give way to when the drive to merge outweighs it. Without it, lumens that meet usually merge. With it, they can still merge where a wall cell dies, and a small lumen can still shrink away.
+
+### Cell domains
+
+Each cell has an apical, a lateral and a basal domain, set by its polarity vector. A site is apical when its direction from the cell's centre lies within the cone of `apical_cos` around the polarity, basal when it lies within the cone of `basal_cos` around the opposite direction, and lateral otherwise. With `basal_cos = -1`, the default, there is no lateral class and everything outside the apical cone is basal, as in earlier versions.
+
+Faces against the matrix and against a lumen are priced by their domain. Between two cells, the five `j_apical_apical` ... `j_basal_basal` offsets are added to the type adhesion according to the domains of the two faces; lateral against lateral gets none. This plays the role of the sub-cellular compartments in CompuCell3D models, without extra objects per cell. With all offsets at 0, cell-cell contact ignores domains and costs nothing extra. With any offset on, each attempt costs about 50% more.
+
+`Snapshot.domains` gives each cell site's domain by the same rule (names in `cpm.DOMAIN_NAMES`), so the domains can be drawn:
+
+```python
+import matplotlib.pyplot as plt
+
+p = {**cpm.PRESETS_3D["cyst"], "apical_cos": 0.81, "basal_cos": 0.62}
+s = cpm.grow((150, 150, 150), seed=1, max_cells=80, tail_mcs=0, **p).final
+k = s.domains.shape[2] // 2
+plt.imshow(s.domains[:, :, k].T, origin="lower", cmap="Set2")  # 0 none, 1 apical, 2 lateral, 3 basal
+```
+
+The apical cone does more than set energies: lumens pump only through apical faces and open only between two apical faces. Narrowing it to give a realistic apical share of the surface (`apical_cos = 0.81`, `basal_cos = 0.62` give about 14% apical, 66% lateral and 20% basal on the 3D cyst) cuts pumping and nucleation. In the multilumen preset, lumens then stayed below 100 sites until `pump_rate` and `nucleation_rate` were raised 2.4-fold and `j_lateral_lumen` and `j_basolateral_lumen` brought down to 4/3 of `j_apical_lumen`.
 
 ### Schedules
 
@@ -429,20 +448,33 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 |---|---|---|
 | `j_cell_cell` | 1.6 | Cell to cell of the same type |
 | `j_cell_cell_mature` | 1.6 | Same, after maturation |
-| `j_cell_matrix` | 1.2 | Basal face to matrix |
+| `j_cell_matrix` | 1.2 | Basal face to matrix (every non-apical face while `basal_cos = -1`) |
 | `j_cell_matrix_mature` | 1.2 | Same, after maturation |
+| `j_lateral_matrix` | 1.2 | Lateral face to matrix; used only when `basal_cos > -1` |
 | `j_apical_matrix` | 4 | Apical face to matrix |
 | `j_apical_lumen` | 1.1 | Apical face to lumen |
 | `j_apical_lumen_mature` | 1.1 | Same, after maturation |
-| `j_basolateral_lumen` | 4 | Any other face to lumen |
+| `j_basolateral_lumen` | 4 | Basal face to lumen (every non-apical face while `basal_cos = -1`) |
+| `j_lateral_lumen` | 4 | Lateral face to lumen; used only when `basal_cos > -1` |
 | `j_lumen_matrix` `shared` | 20 | Lumen to matrix |
 | `apical_cos` | 0.35 | Cosine of the apical cone's half-angle; -1 ignores polarity |
+| `basal_cos` | -1 | Cosine of the basal cone's half-angle, around the opposite of the polarity; -1 means no lateral class |
+| `j_apical_apical` `shared` | 0 | Added to cell-cell `J` where apical meets apical; see Cell domains |
+| `j_apical_lateral` `shared` | 0 | Same, apical against lateral |
+| `j_apical_basal` `shared` | 0 | Same, apical against basal |
+| `j_lateral_basal` `shared` | 0 | Same, lateral against basal |
+| `j_basal_basal` `shared` | 0 | Same, basal against basal; lateral against lateral is the base and gets none |
 
 **Lumen and matrix**
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `lambda_lumen` `shared` | 0.02 | Stiffness of the lumen volume |
+| `pump_area` | 0 | Above 0: each lining cell pumps until it has this many apical faces on the lumen, whatever the pressure. CompuCell3D's `LumenFlux` rule, `Kl·(nCell − sApical/ApArea)` |
+| `pump_area_rate` | 0 | With `pump_area > 0`: inflow per lining cell, volume per MCS, at no apical contact. 0 falls back to `pump_rate`, which in the default pump is per apical face, so the same value pumps tens of times less in area mode. Set `leak_rate = 0` to match CompuCell3D's `Kp = 0` |
+| `pump_apical_only` | 0 | 1: a cell lines a lumen, pumping and leaking, only where its apical faces touch it. 0: every cell touching a lumen lines it, on any face, so one touching it only on lateral or basal faces pumps at the full `pump_area_rate` |
+| `nucleation_reach` | 0 | Above 0: a lumen may open wherever neither lumen nor matrix lies within this many sites, even in cells already lining one |
+| `nucleation_min_cells` | 0 | Above 2: a lumen opens only where apical faces of at least this many cells, the two at the site included, lie within 2 sites. CompuCell3D's `NN = 2` is 3 here |
 | `pump_pressure` | 0.7 | Pressure at which the pump stalls |
 | `pump_pressure_mature` | 0.7 | Same, after maturation |
 | `pump_rate` | 0.04 | Inflow per unit of apical surface |
@@ -450,7 +482,11 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `breach_leak` `shared` | 0.5 | Fluid lost per MCS and face open to the matrix |
 | `nucleation_rate` | 0.002 | Rate at which two facing apical surfaces open a lumen |
 | `lumen_seed_volume` `shared` | 40 | Target volume of a new lumen |
+| `lumen_seed_radius` `shared` | 0 | Radius of the patch a new lumen opens as; 0 keeps the built-in patch (same as 2.45 in 3D, 3.17 in 2D); 0.5 opens a single site. Set `lumen_seed_volume` to match |
+| `lumen_young_stiffness` `shared` | 1 | Stiffness of a new lumen as a multiple of `lambda_lumen` (CompuCell3D's `nucleate_lambda_factor`) |
+| `lumen_young_mcs` `shared` | 0 | MCS over which a lumen's stiffness goes linearly from `lumen_young_stiffness` to 1; 0 keeps it for the lumen's life |
 | `seals_lumens` | 0 | Switch: living cells never tear open between two lumens |
+| `wall_tear_energy` | 0 | Extra energy for a lumen to take a living cell's site where that would join two lumens; continuous version of `seals_lumens` (which is the infinite limit). Useful values are tens of `T`: the barrier competes with the lumen–cell contact energy that a merge removes |
 | `matrix_elasticity` `shared` | 1e-05 | Resistance of the matrix to the tissue's volume |
 
 **Growth and division**
@@ -461,6 +497,9 @@ Defaults are for a 2D cell. The 3D presets override many of them. Parameters mar
 | `cycle_mcs` | 5000 | Length of the cell cycle |
 | `cycle_noise` | 0.2 | Spread of the cycle length |
 | `growth_min_fill` | 0.9 | Growth pauses below this fraction of the target volume |
+| `crit_alpha` | 0 | Contact inhibition, after CompuCell3D's `ContactInhibition`: above 0, growth is multiplied by `α^h(1 − S^h)/(α^h + S^h)`, where `S` is the fraction of the cell's surface faces against other cells (lumen and matrix count in the total only). Cells grow at nearly the full rate while `S < crit_alpha` and stop soon above it |
+| `hill_coef` | 20 | Steepness of the contact-inhibition switch |
+| `contact_memory_mcs` | 50 | Time over which `S` is averaged; CompuCell3D's 0.98 per MCS is 50 |
 | `division_noise` | 0.15 | Tilt of the division axis out of the sheet, in radians; 9 or more is random |
 | `shed_mcs` | 0 | MCS without matrix contact before a cell dies; 0 is never |
 | `death_rate` | 0 | Chance per MCS of dying of age |
